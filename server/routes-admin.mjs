@@ -2344,7 +2344,9 @@ export function createAdminRouter(db) {
    */
   router.post("/patients", (req, res) => {
     const clinic = req.clinic;
-    const body = req.body || {};
+    const body = { ...(req.body || {}) };
+    // Recepcao cadastra, nunca grava campo clinico (igual ao PATCH).
+    if (!hasClinicalAccess(req)) for (const k of CLINICAL_PATIENT_BODY_FIELDS) delete body[k];
     const name = String(body.name || "").trim();
     const phone = normalizePhoneDigits(body.phone || "");
 
@@ -2927,15 +2929,21 @@ export function createAdminRouter(db) {
       });
     }
 
+    // Quem assina o registro é quem está logado: só a gestão escolhe o profissional; os demais assinam
+    // como o próprio cadastro (ou só com o nome, sem cadastro). Antes a enfermagem (ou outro médico)
+    // podia mandar o professionalId/authorName de um médico e emitir receita ou atestado no nome dele.
     let professionalId = null;
-    let authorName = String(body.authorName || req.user?.name || "").trim().slice(0, 120);
-    if (body.professionalId) {
+    let authorName = String(req.user?.name || "").trim().slice(0, 120);
+    const wantedProfId = req.clinicAccesses?.has("gestao")
+      ? String(body.professionalId || req.professionalId || "").trim()
+      : req.professionalId || "";
+    if (wantedProfId) {
       const prof = db
         .prepare("SELECT id, name FROM professionals WHERE id = ? AND clinic_id = ? LIMIT 1")
-        .get(String(body.professionalId).trim(), clinic.id);
+        .get(wantedProfId, clinic.id);
       if (prof) {
         professionalId = prof.id;
-        if (!body.authorName) authorName = prof.name;
+        authorName = prof.name;
       }
     }
 

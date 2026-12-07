@@ -73,6 +73,11 @@ export function createRateLimiter({
         entry.count += 1;
       }
     },
+    /** Desfaz uma tentativa contada antes da hora (ex.: a senha estava certa). */
+    undo(key) {
+      const entry = buckets.get(key);
+      if (entry && entry.count > 0) entry.count -= 1;
+    },
     reset(key) {
       buckets.delete(key);
     },
@@ -402,7 +407,7 @@ export function createActiveClinicMiddleware(db) {
 
 export function createSession(db, userId, req) {
   // Quem entra é da equipe: o endereço por onde entrou vira o dos links que vão para o paciente.
-  if (req) lembrarOrigem(db, req);
+  if (req) lembrarOrigem(db, req, userId);
   const rawToken = makeToken(32);
   const tokenHash = hashSecret(rawToken);
   const now = new Date();
@@ -799,12 +804,15 @@ export function createAuthRouter(db, { rateLimiter = createRateLimiter() } = {})
       .prepare("SELECT * FROM users WHERE lower(email) = ? AND active = 1 LIMIT 1")
       .get(email);
 
+    // Conta a tentativa ANTES de conferir a senha (o scrypt e assincrono): senao varias tentativas
+    // em paralelo passam pela checagem com a contagem antiga e furam o limite.
+    ipLimiter.hit(ipKey);
+    accountLimiter.hit(accountKey);
+
     // Sempre calcula um hash, mesmo sem usuario: tempo de resposta igual nos dois casos.
     const ok = await verifyPasswordAsync(password, userRow ? userRow.password_hash : getDummyPasswordHash());
 
     if (!userRow || !ok) {
-      ipLimiter.hit(ipKey);
-      accountLimiter.hit(accountKey);
       audit(db, req, "auth.login_failed", { userId: userRow?.id || null, status: 401, meta: { email } });
       return res.status(401).json({
         error: "E-mail ou senha incorretos.",
@@ -812,6 +820,7 @@ export function createAuthRouter(db, { rateLimiter = createRateLimiter() } = {})
       });
     }
 
+    ipLimiter.undo(ipKey);
     accountLimiter.reset(accountKey);
     if (passwordNeedsRehash(userRow.password_hash)) {
       db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(password), userRow.id);
@@ -879,11 +888,12 @@ export function createAuthRouter(db, { rateLimiter = createRateLimiter() } = {})
     if (!gate.allowed) return tooMany(res, gate.retryAfterSec);
 
     const row = db.prepare("SELECT * FROM users WHERE id = ?").get(session.user.id);
+    accountLimiter.hit(accountKey); // antes do await: tentativas em paralelo nao furam o limite
     if (!row || !(await verifyPasswordAsync(current, row.password_hash))) {
-      accountLimiter.hit(accountKey);
       audit(db, req, "auth.password_change_failed", { userId: session.user.id, status: 401 });
       return res.status(401).json({ error: "Senha atual incorreta.", code: "INVALID_CREDENTIALS" });
     }
+    accountLimiter.undo(accountKey);
     if (next.length < MIN_PASSWORD_LENGTH || next.length > 256) {
       return res.status(400).json({
         error: `A nova senha precisa ter pelo menos ${MIN_PASSWORD_LENGTH} caracteres.`,

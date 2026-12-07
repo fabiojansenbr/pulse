@@ -92,12 +92,15 @@ export function generateAppointmentIcs({
   if (location) {
     lines.push(`LOCATION:${escapeIcsText(location)}`);
   }
+  // URL e e-mail entram sem escape de texto: tira quebra de linha (senão o e-mail da clínica
+  // injetaria linhas no calendário do paciente) e aspas/;: do nome (parâmetro CN).
+  const semLinha = (v) => String(v).replace(/[\r\n]+/g, "").trim();
   if (url) {
-    lines.push(`URL:${String(url).trim()}`);
+    lines.push(`URL:${semLinha(url)}`);
   }
-  if (organizerEmail) {
-    const cn = organizerName ? `;CN=${escapeIcsText(organizerName)}` : "";
-    lines.push(`ORGANIZER${cn}:mailto:${String(organizerEmail).trim()}`);
+  if (organizerEmail && /^[^\s@"<>;:,]+@[^\s@"<>;:,]+$/.test(semLinha(organizerEmail))) {
+    const cn = organizerName ? `;CN="${semLinha(organizerName).replace(/["\\]/g, "")}"` : "";
+    lines.push(`ORGANIZER${cn}:mailto:${semLinha(organizerEmail)}`);
   }
 
   lines.push(

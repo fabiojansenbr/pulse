@@ -35,8 +35,10 @@ import {
 import { createApp } from "../server/index.mjs";
 import { seedDatabase } from "../server/seed.mjs";
 import { backfillClinicMembers, hashPassword } from "../server/db.mjs";
-import { hardenInstallation } from "../server/auth.mjs";
+import { createRateLimiter, createSession, hardenInstallation, SESSION_COOKIE_NAME } from "../server/auth.mjs";
 import { origemPublica } from "../server/security.mjs";
+import { createPublicRouter } from "../server/routes-public.mjs";
+import express from "express";
 import crypto from "node:crypto";
 
 let passed = 0;
@@ -313,6 +315,99 @@ try {
     assert.equal((await httpJson("/api/admin/sus/cids/I10", { headers: rec.H })).status, 403);
     const val = await httpJson("/api/admin/sus/validate", { method: "POST", headers: med.H, body: JSON.stringify({ codigo: "0301010072", idade: 40, sexo: "F" }) });
     assert.equal(val.status, 200);
+  });
+
+  await test("Segurança/análise de vulnerabilidades: assinatura do prontuário, campo clínico da recepção, financeiro entre clínicas, .ics, links da clínica, Host forjado, limites", async () => {
+    // Sessões criadas direto (sem gastar o limite do demo-login dos próximos testes).
+    const donoDemo = db.prepare("SELECT id FROM users WHERE email = 'admin@pulso.clinic'").get().id;
+    const entrar = (userId) => {
+      const { rawToken } = createSession(db, userId, { headers: {}, ip: "127.0.0.1", socket: {}, get: () => undefined, protocol: "http" });
+      return { "Content-Type": "application/json", Cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`, "X-Clinic-Id": "cli_helena" };
+    };
+    const gestao = entrar(donoDemo);
+    const rec = entrar("usr_demo_recepcao");
+    const enf = entrar("usr_demo_enfermagem");
+    const med = entrar("usr_demo_medico");
+    const pid = db.prepare("SELECT id FROM patients WHERE clinic_id = 'cli_helena' ORDER BY id LIMIT 1").get().id;
+    const antesClinica = db.prepare("SELECT maps_url, hero_image FROM clinics WHERE id = 'cli_helena'").get();
+    const antesOrigem = db.prepare("SELECT value FROM pulso_config WHERE key = 'origem_publica'").get()?.value;
+    try {
+    const outroProf = db.prepare("SELECT id FROM professionals WHERE clinic_id = 'cli_helena' AND id != 'prof_rafael' LIMIT 1").get().id;
+
+    // 1) Enfermagem não emite receita no nome do médico; médico assina como ele mesmo; gestão escolhe.
+    const rx = { noteType: "prescription", professionalId: "prof_rafael", authorName: "Dr. Rafael Nogueira", prescription: [{ medication: "Amoxicilina 500mg" }] };
+    const nEnf = await httpJson(`/api/admin/patients/${pid}/notes`, { method: "POST", headers: enf, body: JSON.stringify(rx) });
+    assert.equal(nEnf.status, 201, JSON.stringify(nEnf.json));
+    assert.notEqual(nEnf.json.note.professionalId, "prof_rafael", "enfermagem não assina como o médico");
+    assert.notEqual(nEnf.json.note.authorName, "Dr. Rafael Nogueira");
+    const nMed = await httpJson(`/api/admin/patients/${pid}/notes`, { method: "POST", headers: med, body: JSON.stringify({ ...rx, professionalId: outroProf, authorName: "Outro" }) });
+    assert.equal(nMed.status, 201);
+    assert.equal(nMed.json.note.professionalId, "prof_rafael", "médico assina como ele mesmo");
+    const nGes = await httpJson(`/api/admin/patients/${pid}/notes`, { method: "POST", headers: gestao, body: JSON.stringify({ ...rx, professionalId: outroProf }) });
+    assert.equal(nGes.json.note.professionalId, outroProf, "gestão escolhe o profissional");
+
+    // 2) Recepção cadastra paciente sem gravar campo clínico.
+    const novo = await httpJson("/api/admin/patients", { method: "POST", headers: rec, body: JSON.stringify({ name: "Paciente Recepção Teste", phone: "11955554444", allergies: "Nenhuma", medications: "Remédio falso", chiefComplaint: "Inventado" }) });
+    assert.ok(novo.status === 200 || novo.status === 201, JSON.stringify(novo.json));
+    const novoId = novo.json.patient?.id || db.prepare("SELECT id FROM patients WHERE phone LIKE '%955554444%'").get().id;
+    const fichaNova = db.prepare("SELECT allergies, medications, chief_complaint FROM patients WHERE id = ?").get(novoId);
+    assert.equal(fichaNova.allergies || "", "");
+    assert.equal(fichaNova.medications || "", "");
+    assert.equal(fichaNova.chief_complaint || "", "");
+
+    // 3) Lançamento financeiro não aceita paciente/profissional de outra clínica.
+    const nowIso = new Date().toISOString();
+    db.prepare("INSERT OR IGNORE INTO clinics (id, slug, name, specialty, created_at, updated_at) VALUES ('cli_sec_outra', 'sec-outra', 'Outra Clínica', 'Clínica geral', ?, ?)").run(nowIso, nowIso);
+    db.prepare("INSERT OR IGNORE INTO patients (id, clinic_id, name, phone, created_at, updated_at) VALUES ('pat_sec_outra', 'cli_sec_outra', 'Paciente De Outra', '11900001111', ?, ?)").run(nowIso, nowIso);
+    const tx = await httpJson("/api/admin/finance/transactions", { method: "POST", headers: gestao, body: JSON.stringify({ type: "income", description: "x", amountCents: 100, method: "cash", patientId: "pat_sec_outra" }) });
+    assert.equal(tx.status, 404, JSON.stringify(tx.json));
+    assert.ok(!JSON.stringify(tx.json).includes("Paciente De Outra"));
+
+    // 4) .ics: e-mail/URL com quebra de linha não injetam linhas no calendário.
+    const ics = generateAppointmentIcs({ uid: "u1", title: "Consulta", startsAt: nowIso, endsAt: nowIso, organizerName: 'Clin";X=1', organizerEmail: "a@b.c\r\nBEGIN:VEVENT", url: "https://x.test\r\nATTENDEE:mailto:z@z.z" });
+    assert.ok(!/\r\nBEGIN:VEVENT\r\n(?!.*SUMMARY)/.test(ics.split("BEGIN:VEVENT")[2] || ""), "não abre evento extra");
+    assert.equal(ics.split("BEGIN:VEVENT").length, 2, "um só evento");
+    assert.ok(!ics.includes("\r\nATTENDEE:"), "URL não injeta linha");
+
+    // 5) Links da clínica no site: nada de javascript:.
+    const st = await httpJson("/api/admin/studio/clinic", { method: "PUT", headers: gestao, body: JSON.stringify({ mapsUrl: "javascript:alert(1)", heroImage: "javascript:alert(2)" }) });
+    assert.equal(st.status, 200, JSON.stringify(st.json));
+    const cl = db.prepare("SELECT maps_url, hero_image FROM clinics WHERE id = 'cli_helena'").get();
+    assert.ok(!/javascript:/i.test(cl.maps_url + cl.hero_image));
+
+    // 6) Host forjado no login não troca o endereço dos links dos pacientes.
+    // (o login chama createSession com o pedido; aqui o pedido vem com o Host que o atacante quiser)
+    const pedidoCom = (host) => ({ protocol: "http", headers: { host }, get: (h) => (h.toLowerCase() === "host" ? host : undefined), ip: "127.0.0.1", socket: {} });
+    db.prepare("INSERT INTO pulso_config (key, value, updated_at) VALUES ('origem_publica', 'http://127.0.0.1:4320', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(nowIso);
+    createSession(db, "usr_demo_recepcao", pedidoCom("recepcao-forjada.test"));
+    assert.ok(!origemPublica(db).includes("forjada"), "quem não é dono não grava o endereço");
+    createSession(db, donoDemo, pedidoCom("clinica-real.test"));
+    assert.equal(origemPublica(db), "http://clinica-real.test", "instalação nova: o dono grava o endereço");
+    createSession(db, donoDemo, pedidoCom("site-falso.test"));
+    assert.equal(origemPublica(db), "http://clinica-real.test", "depois de gravado, o login não troca mais");
+
+    // 7) Rotas públicas que gravam têm limite por IP.
+    const pubApp = express();
+    pubApp.use(express.json());
+    pubApp.use("/api/public", createPublicRouter(db, { writeLimiter: createRateLimiter({ maxAttempts: 2 }) }));
+    const pubServer = pubApp.listen(0, "127.0.0.1");
+    await new Promise((r) => pubServer.once("listening", r));
+    try {
+      const url = `http://127.0.0.1:${pubServer.address().port}/api/public/confirm/cfm_nao_existe`;
+      const st3 = [];
+      for (let i = 0; i < 3; i++) st3.push((await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status);
+      assert.deepEqual(st3, [404, 404, 429]);
+    } finally {
+      pubServer.close();
+    }
+    } finally {
+      // Não deixa rastro para os próximos testes.
+      db.prepare("UPDATE clinics SET maps_url = ?, hero_image = ? WHERE id = 'cli_helena'").run(antesClinica.maps_url, antesClinica.hero_image);
+      if (antesOrigem) db.prepare("UPDATE pulso_config SET value = ? WHERE key = 'origem_publica'").run(antesOrigem);
+      else db.prepare("DELETE FROM pulso_config WHERE key = 'origem_publica'").run();
+      db.prepare("DELETE FROM patients WHERE id = 'pat_sec_outra'").run();
+      db.prepare("DELETE FROM clinics WHERE id = 'cli_sec_outra'").run();
+    }
   });
 
   await test("Recepção recebe: gera Pix da consulta (QR + copia e cola), confirma, recebe em dinheiro e fecha o caixa do dia", async () => {
@@ -2725,6 +2820,16 @@ try {
     const status = [];
     for (let i = 0; i < 24; i++) status.push((await fetch(`${BASE}/api/v1/patients`, { headers: { Authorization: `Bearer pls_live_errada_${i}` } })).status);
     assert.ok(status.includes(429), `tentativas seguidas são limitadas: ${status.join(",")}`);
+  });
+
+  await test("Segurança/login: tentativas em paralelo não furam o limite por conta", async () => {
+    // Por último (bloqueia o IP de teste no login): tentativas em paralelo não furam o limite por conta.
+    const tentativas = await Promise.all(
+      Array.from({ length: 20 }, () => httpJson("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: "alvo-paralelo@pulso.test", password: "errada-123" }) })),
+    );
+    const s401 = tentativas.filter((t) => t.status === 401).length;
+    assert.ok(s401 <= 8, `no máximo 8 senhas conferidas por conta (foram ${s401})`);
+    assert.ok(tentativas.some((t) => t.status === 429));
   });
 
 } finally {

@@ -199,15 +199,28 @@ function sanitizeFaqs(raw) {
     .slice(0, 25);
 }
 
+/** Link/imagem que a clínica digita e vai para href/src do site: só http(s) ou caminho do próprio Pulso (nada de javascript:). */
+function urlSegura(raw, max = 300) {
+  const v = String(raw || "").trim().slice(0, max);
+  if (!v) return "";
+  if (v.startsWith("/") && !v.startsWith("//") && !v.includes("\\")) return v;
+  try {
+    const u = new URL(v);
+    return u.protocol === "https:" || u.protocol === "http:" ? v : "";
+  } catch {
+    return "";
+  }
+}
+
 function sanitizeGallery(raw) {
   if (!Array.isArray(raw)) return [];
   return raw
     .map((item) => {
       if (typeof item === "string") {
-        return { url: item.trim().slice(0, 300), caption: "" };
+        return { url: urlSegura(item), caption: "" };
       }
       return {
-        url: String(item?.url || item?.src || "").trim().slice(0, 300),
+        url: urlSegura(item?.url || item?.src),
         caption: String(item?.caption || item?.alt || "").trim().slice(0, 160),
       };
     })
@@ -884,8 +897,8 @@ export function buildFinanceSummary(db, clinic, filters = {}) {
         p.phone AS patient_phone,
         pr.name AS professional_name
       FROM transactions t
-      LEFT JOIN patients p ON p.id = t.patient_id
-      LEFT JOIN professionals pr ON pr.id = t.professional_id
+      LEFT JOIN patients p ON p.id = t.patient_id AND p.clinic_id = t.clinic_id
+      LEFT JOIN professionals pr ON pr.id = t.professional_id AND pr.clinic_id = t.clinic_id
       WHERE ${conditions.join(" AND ")}
       ORDER BY t.due_date DESC, t.created_at DESC
     `)
@@ -1105,8 +1118,8 @@ async function createStandalonePixCharge(db, clinic, body = {}) {
     .prepare(`
       SELECT t.*, p.name AS patient_name, p.phone AS patient_phone, pr.name AS professional_name
       FROM transactions t
-      LEFT JOIN patients p ON p.id = t.patient_id
-      LEFT JOIN professionals pr ON pr.id = t.professional_id
+      LEFT JOIN patients p ON p.id = t.patient_id AND p.clinic_id = t.clinic_id
+      LEFT JOIN professionals pr ON pr.id = t.professional_id AND pr.clinic_id = t.clinic_id
       WHERE t.id = ? LIMIT 1
     `)
     .get(id);
@@ -1301,7 +1314,7 @@ export function createGrowthAdminRouter(db) {
     const recentes = db
       .prepare(`
         SELECT t.id, t.description, t.amount_cents, t.method, t.paid_at, p.name AS patient_name
-        FROM transactions t LEFT JOIN patients p ON p.id = t.patient_id
+        FROM transactions t LEFT JOIN patients p ON p.id = t.patient_id AND p.clinic_id = t.clinic_id
         WHERE t.clinic_id = ? AND t.status = 'paid' AND t.type = 'income'
         ORDER BY t.paid_at DESC LIMIT 7
       `)
@@ -1386,6 +1399,18 @@ export function createGrowthAdminRouter(db) {
       const professionalId = body.professionalId ? String(body.professionalId).trim() : null;
       const appointmentId = body.appointmentId ? String(body.appointmentId).trim() : null;
       const proposalId = body.proposalId ? String(body.proposalId).trim() : null;
+      // Paciente, profissional, consulta e proposta precisam ser desta clínica (senão o lançamento
+      // mostraria nome e telefone de paciente de outra clínica).
+      for (const [table, value, label] of [
+        ["patients", patientId, "Paciente"],
+        ["professionals", professionalId, "Profissional"],
+        ["appointments", appointmentId, "Consulta"],
+        ["proposals", proposalId, "Proposta"],
+      ]) {
+        if (value && !db.prepare(`SELECT 1 FROM ${table} WHERE id = ? AND clinic_id = ? LIMIT 1`).get(value, clinic.id)) {
+          return res.status(404).json({ error: `${label} informado não encontrado nesta clínica.`, code: "NOT_FOUND" });
+        }
+      }
 
       let pixTxid = "";
       let pixPayload = "";
@@ -1440,8 +1465,8 @@ export function createGrowthAdminRouter(db) {
         .prepare(`
           SELECT t.*, p.name AS patient_name, p.phone AS patient_phone, pr.name AS professional_name
           FROM transactions t
-          LEFT JOIN patients p ON p.id = t.patient_id
-          LEFT JOIN professionals pr ON pr.id = t.professional_id
+          LEFT JOIN patients p ON p.id = t.patient_id AND p.clinic_id = t.clinic_id
+          LEFT JOIN professionals pr ON pr.id = t.professional_id AND pr.clinic_id = t.clinic_id
           WHERE t.id = ? LIMIT 1
         `)
         .get(id);
@@ -1531,8 +1556,8 @@ export function createGrowthAdminRouter(db) {
       .prepare(`
         SELECT t.*, p.name AS patient_name, p.phone AS patient_phone, pr.name AS professional_name
         FROM transactions t
-        LEFT JOIN patients p ON p.id = t.patient_id
-        LEFT JOIN professionals pr ON pr.id = t.professional_id
+        LEFT JOIN patients p ON p.id = t.patient_id AND p.clinic_id = t.clinic_id
+        LEFT JOIN professionals pr ON pr.id = t.professional_id AND pr.clinic_id = t.clinic_id
         WHERE t.id = ? LIMIT 1
       `)
       .get(existing.id);
@@ -1569,6 +1594,10 @@ export function createGrowthAdminRouter(db) {
     const dueDate = body.dueDate != null ? String(body.dueDate).slice(0, 10) : existing.due_date;
     const professionalId =
       body.professionalId !== undefined ? (body.professionalId ? String(body.professionalId) : null) : existing.professional_id;
+    if (professionalId && professionalId !== existing.professional_id
+      && !db.prepare("SELECT 1 FROM professionals WHERE id = ? AND clinic_id = ? LIMIT 1").get(professionalId, clinic.id)) {
+      return res.status(404).json({ error: "Profissional informado não encontrado nesta clínica.", code: "NOT_FOUND" });
+    }
     const paidAt =
       status === "paid" ? existing.paid_at || new Date().toISOString() : status === "pending" ? null : existing.paid_at;
 
@@ -1583,8 +1612,8 @@ export function createGrowthAdminRouter(db) {
       .prepare(`
         SELECT t.*, p.name AS patient_name, p.phone AS patient_phone, pr.name AS professional_name
         FROM transactions t
-        LEFT JOIN patients p ON p.id = t.patient_id
-        LEFT JOIN professionals pr ON pr.id = t.professional_id
+        LEFT JOIN patients p ON p.id = t.patient_id AND p.clinic_id = t.clinic_id
+        LEFT JOIN professionals pr ON pr.id = t.professional_id AND pr.clinic_id = t.clinic_id
         WHERE t.id = ? LIMIT 1
       `)
       .get(existing.id);
@@ -1731,7 +1760,7 @@ export function createGrowthAdminRouter(db) {
       body.address != null ? String(body.address).trim().slice(0, 240) : clinic.address,
       body.city != null ? String(body.city).trim().slice(0, 80) : clinic.city,
       body.state != null ? String(body.state).trim().toUpperCase().slice(0, 2) : clinic.state,
-      body.mapsUrl != null ? String(body.mapsUrl).trim().slice(0, 400) : clinic.maps_url,
+      body.mapsUrl != null ? urlSegura(body.mapsUrl, 400) : clinic.maps_url,
       body.googleRating != null ? Math.min(5, Math.max(1, Number(body.googleRating) || 4.9)) : clinic.google_rating,
       body.googleReviewsCount != null ? Math.max(0, Math.round(Number(body.googleReviewsCount) || 0)) : clinic.google_reviews_count,
       nextPixKey,
@@ -1743,7 +1772,7 @@ export function createGrowthAdminRouter(db) {
       body.avgTicketCents != null ? Math.max(0, Math.round(Number(body.avgTicketCents) || 0)) : clinic.avg_ticket_cents,
       nextOpeningHours,
       body.openingHoursLabel != null ? String(body.openingHoursLabel).trim().slice(0, 140) : clinic.opening_hours_label,
-      body.heroImage != null ? String(body.heroImage).trim().slice(0, 300) : clinic.hero_image,
+      body.heroImage != null ? urlSegura(body.heroImage) : clinic.hero_image,
       nextGallery,
       nextTestimonials,
       nextFaqs,
@@ -1967,7 +1996,7 @@ export function createGrowthAdminRouter(db) {
       role,
       String(body.registry || "").trim().slice(0, 80),
       String(body.bio || "").trim().slice(0, 500),
-      String(body.avatarUrl || "/clinica/medico-1.webp").trim().slice(0, 300),
+      urlSegura(body.avatarUrl) || "/clinica/medico-1.webp",
       String(body.roomName || "Consultório 01").trim().slice(0, 80),
       Math.max(0, Math.min(100, Number(body.commissionPct ?? 45))),
       Math.max(10, Math.min(120, Math.round(Number(body.slotIntervalMin || 30)))),
@@ -2007,7 +2036,7 @@ export function createGrowthAdminRouter(db) {
       body.role != null ? String(body.role).trim().slice(0, 120) : existing.role,
       body.registry != null ? String(body.registry).trim().slice(0, 80) : existing.registry,
       body.bio != null ? String(body.bio).trim().slice(0, 500) : existing.bio,
-      body.avatarUrl != null ? String(body.avatarUrl).trim().slice(0, 300) : existing.avatar_url,
+      body.avatarUrl != null ? urlSegura(body.avatarUrl) : existing.avatar_url,
       body.roomName != null ? String(body.roomName).trim().slice(0, 80) : existing.room_name,
       body.commissionPct != null ? Math.max(0, Math.min(100, Number(body.commissionPct))) : existing.commission_pct,
       body.slotIntervalMin != null ? Math.max(10, Math.min(120, Math.round(Number(body.slotIntervalMin)))) : existing.slot_interval_min,

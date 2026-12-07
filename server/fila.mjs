@@ -646,7 +646,7 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     const rows = db
       .prepare(`
         SELECT t.id, t.amount_cents, t.method, t.category, t.paid_at, t.description, p.name AS patient_name
-        FROM transactions t LEFT JOIN patients p ON p.id = t.patient_id
+        FROM transactions t LEFT JOIN patients p ON p.id = t.patient_id AND p.clinic_id = t.clinic_id
         WHERE t.clinic_id = ? AND t.type = 'income' AND t.status = 'paid' AND substr(COALESCE(t.paid_at, ''), 1, 10) >= ?
         ORDER BY t.paid_at DESC LIMIT 300
       `)
@@ -676,7 +676,7 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     const rows = db
       .prepare(`
         SELECT t.*, p.name AS patient_name, p.phone AS patient_phone
-        FROM recepcao_tarefas t LEFT JOIN patients p ON p.id = t.patient_id
+        FROM recepcao_tarefas t LEFT JOIN patients p ON p.id = t.patient_id AND p.clinic_id = t.clinic_id
         WHERE t.clinic_id = ? AND (t.done_at IS NULL OR t.done_at >= ?)
         ORDER BY t.done_at IS NOT NULL, COALESCE(t.due_date, '9999') ASC, t.created_at ASC
         LIMIT 200

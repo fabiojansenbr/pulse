@@ -246,13 +246,31 @@ export function origemDoPainel(req) {
   return /^[a-z0-9.-]+(:\d{1,5})?$/i.test(host) ? `${req.protocol}://${host}` : `http://127.0.0.1:${process.env.PORT || 4320}`;
 }
 
-/** Chamado quando alguém da equipe entra: guarda o endereço por onde a clínica usa o Pulso. */
-export function lembrarOrigem(db, req) {
+function origemLocal(origem) {
+  try {
+    const h = new URL(origem).hostname.replace(/^\[|\]$/g, "");
+    return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127\./.test(h) || h === "0.0.0.0";
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Chamado quando alguém da equipe entra: guarda o endereço por onde a clínica usa o Pulso.
+ * O Host vem do pedido e pode ser forjado (curl com "Host: site-falso"): por isso só o dono de uma
+ * clínica grava, e só enquanto o endereço guardado ainda é o do próprio computador (instalação nova).
+ * Depois disso o endereço não muda pelo login; para trocar, use PULSO_PUBLIC_URL.
+ */
+export function lembrarOrigem(db, req, userId = null) {
   if (normalizarOrigem(process.env.PULSO_PUBLIC_URL)) return;
   const origem = normalizarOrigem(origemDoPainel(req));
   if (!origem) return;
   try {
     origemTabela(db);
+    const dono = userId && db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ? AND role = 'owner' LIMIT 1").get(userId);
+    if (!dono) return;
+    const atual = normalizarOrigem(db.prepare("SELECT value FROM pulso_config WHERE key = 'origem_publica'").get()?.value);
+    if (atual && !origemLocal(atual)) return;
     db.prepare("INSERT INTO pulso_config (key, value, updated_at) VALUES ('origem_publica', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").run(origem, new Date().toISOString());
   } catch {
     // sem a origem gravada, cai no padrão

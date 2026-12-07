@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { origemPublica } from "./security.mjs";
+import { getClientIp, origemPublica } from "./security.mjs";
+import { createRateLimiter } from "./auth.mjs";
 import { tvChaveDe } from "./fila.mjs";
 import express from "express";
 import {
@@ -440,8 +441,25 @@ function loadAppointmentByToken(db, token, tokenColumn = "confirm_token") {
     .get(token);
 }
 
-export function createPublicRouter(db) {
+// Rotas sem login que gravam (agendar, confirmar, triagem, proposta): limite por IP, senão um script
+// enche a agenda da clínica de consultas falsas em minutos.
+const PUBLIC_WRITE_WINDOW_MS = 10 * 60 * 1000;
+const PUBLIC_WRITE_MAX = Math.max(1, Number(process.env.PULSO_PUBLIC_WRITE_LIMIT) || 60);
+
+export function createPublicRouter(db, { writeLimiter = createRateLimiter({ windowMs: PUBLIC_WRITE_WINDOW_MS, maxAttempts: PUBLIC_WRITE_MAX }) } = {}) {
   const router = express.Router();
+
+  router.use((req, res, next) => {
+    if (req.method !== "POST") return next();
+    const key = `public-write:${getClientIp(req)}`;
+    const gate = writeLimiter.check(key);
+    if (!gate.allowed) {
+      res.setHeader("Retry-After", String(gate.retryAfterSec));
+      return res.status(429).json({ error: "Muitas tentativas seguidas. Espere alguns minutos e tente de novo.", code: "RATE_LIMITED" });
+    }
+    writeLimiter.hit(key);
+    return next();
+  });
 
   // Lista publica de clinicas (para switcher ou descoberta)
   router.get("/clinics", (_req, res) => {
@@ -556,15 +574,16 @@ export function createPublicRouter(db) {
 
       const body = req.body || {};
       const patientInput = body.patient || {};
-      const patientName = String(patientInput.name || body.patientName || body.name || "").trim();
-      const patientPhoneRaw = String(patientInput.phone || body.patientPhone || body.phone || "").trim();
+      // Rota sem login: todo texto tem tamanho máximo (senão um script enche o banco).
+      const patientName = String(patientInput.name || body.patientName || body.name || "").trim().slice(0, 140);
+      const patientPhoneRaw = String(patientInput.phone || body.patientPhone || body.phone || "").trim().slice(0, 40);
       const patientPhone = normalizePhoneDigits(patientPhoneRaw);
-      const patientEmail = String(patientInput.email || body.patientEmail || body.email || "").trim().toLowerCase();
-      const patientCpf = String(patientInput.cpf || body.cpf || "").trim();
-      const patientBirthDate = String(patientInput.birthDate || body.birthDate || "").trim();
-      const chiefComplaint = String(body.chiefComplaint || body.complaint || "").trim();
-      const utmSource = String(body.utmSource || "").trim();
-      const utmCampaign = String(body.utmCampaign || "").trim();
+      const patientEmail = String(patientInput.email || body.patientEmail || body.email || "").trim().toLowerCase().slice(0, 160);
+      const patientCpf = String(patientInput.cpf || body.cpf || "").trim().slice(0, 20);
+      const patientBirthDate = String(patientInput.birthDate || body.birthDate || "").trim().slice(0, 10);
+      const chiefComplaint = String(body.chiefComplaint || body.complaint || "").trim().slice(0, 1000);
+      const utmSource = String(body.utmSource || "").trim().slice(0, 120);
+      const utmCampaign = String(body.utmCampaign || "").trim().slice(0, 120);
       const serviceId = String(body.serviceId || "").trim();
       const requestedProfId = String(body.professionalId || "").trim();
       const startsAtRaw = String(body.startsAt || "").trim();
@@ -947,9 +966,11 @@ export function createPublicRouter(db) {
           primaryColor: row.clinic_primary_color,
           depositPolicy: row.clinic_deposit_policy,
         },
+        // Quem tem o link pode não ser o dono da ficha (agendou com o telefone dele): só o primeiro
+        // nome, como na triagem. Nome completo e telefone da ficha não saem por link público.
         patient: {
-          name: row.patient_name || "Paciente",
-          phone: row.patient_phone || "",
+          name: String(row.patient_name || "Paciente").trim().split(/\s+/)[0],
+          phone: "",
         },
         professional: {
           id: row.professional_id,
@@ -1188,12 +1209,13 @@ export function createPublicRouter(db) {
     }
 
     const body = req.body || {};
-    const chiefComplaint = String(body.chiefComplaint || "").trim();
-    const allergies = String(body.allergies || "").trim();
-    const medications = String(body.medications || "").trim();
-    const bloodType = String(body.bloodType || "").trim();
-    const cpf = String(body.cpf || "").trim();
-    const birthDate = String(body.birthDate || "").trim();
+    // Rota sem login: todo texto tem tamanho máximo.
+    const chiefComplaint = String(body.chiefComplaint || "").trim().slice(0, 1000);
+    const allergies = String(body.allergies || "").trim().slice(0, 500);
+    const medications = String(body.medications || "").trim().slice(0, 500);
+    const bloodType = String(body.bloodType || "").trim().slice(0, 5);
+    const cpf = String(body.cpf || "").trim().slice(0, 20);
+    const birthDate = String(body.birthDate || "").trim().slice(0, 10);
 
     if (chiefComplaint.length < 3) {
       return res.status(400).json({
@@ -1210,11 +1232,11 @@ export function createPublicRouter(db) {
       allergies,
       medications,
       bloodType,
-      symptomsDuration: String(body.symptomsDuration || "").trim(),
+      symptomsDuration: String(body.symptomsDuration || "").trim().slice(0, 120),
       conditions: Array.isArray(body.conditions)
-        ? body.conditions.map((c) => String(c).trim()).filter(Boolean)
+        ? body.conditions.slice(0, 30).map((c) => String(c).trim().slice(0, 120)).filter(Boolean)
         : existingTriage.conditions || [],
-      surgeries: String(body.surgeries || "").trim(),
+      surgeries: String(body.surgeries || "").trim().slice(0, 500),
       painLevel: body.painLevel != null ? Number(body.painLevel) : existingTriage.painLevel ?? null,
       pregnant: Boolean(body.pregnant),
       smoker: Boolean(body.smoker),
@@ -1433,7 +1455,7 @@ export function createPublicRouter(db) {
       const nowIso = new Date().toISOString();
 
       if (action === "question") {
-        const question = String(req.body?.notes || req.body?.question || "").trim();
+        const question = String(req.body?.notes || req.body?.question || "").trim().slice(0, 1000);
         if (question) {
           const line = `[${nowIso.slice(0, 16)}] Duvida na proposta "${row.title}": ${question}`;
           db.prepare("UPDATE patients SET notes = TRIM(notes || char(10) || ?), updated_at = ? WHERE id = ?").run(

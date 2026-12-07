@@ -183,8 +183,9 @@ Coloque um proxy com HTTPS na frente: o do Dokploy ou Coolify, Caddy (`seu-domin
 | `PORT` / `HOST` | Porta (padrão `4320`) e endereço (padrão `127.0.0.1`; no Docker, `0.0.0.0`). |
 | `NODE_ENV=production` | Modo produção: sem demo, CORS fechado e código de instalação. |
 | `PULSO_SETUP_TOKEN` | Código de instalação fixo (senão um aleatório sai no log). |
-| `PULSO_PUBLIC_URL` | Endereço da clínica na internet (ex.: `https://pulso.suaclinica.com.br`). É ele que vai nos links de confirmação, triagem e Pix. Sem ela, o Pulso usa o endereço por onde a equipe entrou no painel. |
+| `PULSO_PUBLIC_URL` | Endereço da clínica na internet (ex.: `https://pulso.suaclinica.com.br`). É ele que vai nos links de confirmação, triagem e Pix. Sem ela, o Pulso usa o endereço por onde o dono entrou no painel pela primeira vez fora do próprio computador; depois disso o endereço só muda por esta variável. |
 | `PULSO_TRUST_PROXY` | Proxy reverso confiável (ex.: `1`, `loopback`, `10.0.0.0/8`). |
+| `PULSO_PUBLIC_WRITE_LIMIT` | Quantos agendamentos, confirmações, triagens e respostas de proposta cada IP faz em 10 minutos nas páginas públicas (padrão `60`). |
 | `PULSO_DEMO=1` ou `0` | Liga ou desliga a clínica de demonstração. |
 
 ### Desenvolvimento

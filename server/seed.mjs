@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { getDb, hashPassword, hashSecret, openDatabase } from "./db.mjs";
 import { generatePixPayload } from "./pix.mjs";
+import { DEMO_API_KEY, DEMO_API_KEY_ID } from "./security.mjs";
 
 const DEFAULT_HOURS = {
   0: { enabled: false, start: "08:00", end: "12:00", lunchStart: "", lunchEnd: "" },
@@ -1722,19 +1723,22 @@ export function seedDatabase(db, { force = false, now = new Date(), withDemoUser
       makeDateOffset(-1, 15, 1, now),
     );
 
-    const demoKeyRaw = "pls_live_demo_helena_2026_pulso";
-    db.prepare(`
-      INSERT INTO api_keys (id, clinic_id, name, key_prefix, key_hash, scopes_json, active, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-    `).run(
-      "key_demo_01",
-      "cli_helena",
-      "Integração n8n / ZapFlow (Demo)",
-      "pls_live_demo",
-      hashSecret(demoKeyRaw),
-      JSON.stringify(["read", "write"]),
-      nowIso,
-    );
+    // Chave de API de DEMONSTRACAO: o valor e publico (esta no repositorio), entao so existe
+    // no modo demo, como o login demo. Fora dele, hardenInstallation apaga a chave.
+    if (withDemoUser) {
+      db.prepare(`
+        INSERT INTO api_keys (id, clinic_id, name, key_prefix, key_hash, scopes_json, active, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+      `).run(
+        DEMO_API_KEY_ID,
+        "cli_helena",
+        "Integração n8n / ZapFlow (Demo)",
+        "pls_live_demo",
+        hashSecret(DEMO_API_KEY),
+        JSON.stringify(["read", "write"]),
+        nowIso,
+      );
+    }
 
     db.exec("COMMIT");
     return {

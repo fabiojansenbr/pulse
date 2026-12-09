@@ -9,6 +9,7 @@ import {
   createRequireApiKey,
   createRequireAuth,
   getMembershipRole,
+  parseAccesses,
 } from "./auth.mjs";
 import { audit, origemDoPainel } from "./security.mjs";
 import {
@@ -2080,16 +2081,23 @@ export function createGrowthAdminRouter(db) {
   // 4. MODO AGÊNCIA (Multi-Clínica + Clonador de Clínica-Demo Instantânea)
   // =========================================================================
 
+  // Mesma regra de getMembership: dono, admin ou accesses com "gestao".
+  const isGestaoMemberRow = (row) =>
+    parseAccesses(row.member_accesses, row.member_role, row.member_professional_id).has("gestao");
+
   router.get("/agency/clinics", (req, res) => {
     const baseOrigin = getBaseOrigin(req);
     const start30dDate = addDaysToDateStr(getSaoPauloTodayDateStr(), -29);
+    // So as clinicas em que o usuario tem gestao: faturamento e config (Pix) sao da gestao.
     const rows = db
       .prepare(`
-        SELECT c.* FROM clinics c
+        SELECT c.*, m.role AS member_role, m.accesses AS member_accesses, m.professional_id AS member_professional_id
+        FROM clinics c
         JOIN clinic_members m ON m.clinic_id = c.id AND m.user_id = ?
         ORDER BY c.is_demo ASC, c.created_at ASC
       `)
-      .all(req.user.id);
+      .all(req.user.id)
+      .filter(isGestaoMemberRow);
 
     const clinics = rows.map((c) => {
       const patientsCount =
@@ -2201,15 +2209,17 @@ export function createGrowthAdminRouter(db) {
     }
 
     const sourceId = String(body.sourceClinicId || req.clinic.id || "cli_helena").trim();
-    // So da para clonar uma clinica da qual voce e membro.
+    // So da para clonar uma clinica em que voce tem gestao (comissoes, precos e config sao da gestao).
     const source =
       db
         .prepare(`
-          SELECT c.* FROM clinics c
+          SELECT c.*, m.role AS member_role, m.accesses AS member_accesses, m.professional_id AS member_professional_id
+          FROM clinics c
           JOIN clinic_members m ON m.clinic_id = c.id AND m.user_id = ?
-          WHERE c.id = ? OR c.slug = ? LIMIT 1
+          WHERE c.id = ? OR c.slug = ?
         `)
-        .get(req.user.id, sourceId, sourceId) || req.clinic;
+        .all(req.user.id, sourceId, sourceId)
+        .find(isGestaoMemberRow) || req.clinic;
 
     const slug = ensureUniqueSlug(db, body.slug || name);
     const specialty = String(body.specialty || source.specialty).trim().slice(0, 160);

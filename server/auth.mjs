@@ -13,6 +13,8 @@ import {
   verifyPasswordAsync,
 } from "./db.mjs";
 import {
+  DEMO_API_KEY,
+  DEMO_API_KEY_ID,
   DEMO_EMAIL,
   DEMO_PASSWORD,
   audit,
@@ -616,6 +618,14 @@ export function hardenInstallation(db, { log = console } = {}) {
     for (const p of Object.values(DEMO_TEAM)) {
       db.prepare("UPDATE users SET active = 0 WHERE id = ? AND active = 1").run(p.id);
       db.prepare("DELETE FROM sessions WHERE user_id = ?").run(p.id);
+    }
+    // Chave de API demo (valor publico): apaga pelo hash, nao so pelo id, para limpar
+    // bancos antigos e qualquer copia com o mesmo valor.
+    const demoKey = db
+      .prepare("DELETE FROM api_keys WHERE key_hash = ? OR id = ?")
+      .run(hashSecret(DEMO_API_KEY), DEMO_API_KEY_ID);
+    if (demoKey.changes > 0) {
+      log.warn?.("[pulso] Chave de API demo (valor publico) foi APAGADA porque o modo demo esta desligado.");
     }
     const demo = db
       .prepare("SELECT id, password_hash FROM users WHERE lower(email) = ? AND active = 1 LIMIT 1")

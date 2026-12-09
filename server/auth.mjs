@@ -182,18 +182,62 @@ export function listClinicsForUser(db, userId) {
 }
 
 // ---------------------------------------------------------------------------
-// Convites: a gestao de uma clinica nao poe a conta de outra pessoa na equipe sozinha.
-// Quem ja tem conta so vira membro quando aceita o convite ao entrar.
+// Convites: a gestao de uma clinica nao poe a conta de outra pessoa na equipe sozinha, e o
+// cadastro nao revela quem ja tem conta no Pulso. Conta nova e conta existente viram o mesmo
+// convite; a pessoa so vira membro quando entra (conta nova) ou aceita (conta existente).
 // ---------------------------------------------------------------------------
 
-/** Cria (ou renova) o convite. Nao mexe em clinic_members: ate aceitar, a pessoa nao e da equipe. */
-export function inviteToClinic(db, { userId, clinicId, name = "", email = "", role = "atendente", accesses = "", professionalId = null, invitedBy = null }) {
+/**
+ * Situacao do e-mail nesta clinica antes de convidar: "member", "invited" ou null.
+ * Devolve tambem o id da conta, se existir.
+ */
+export function staffEmailStatus(db, clinicId, email) {
+  const user = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
+  if (!user) return { userId: null, status: null };
+  if (db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ? AND clinic_id = ?").get(user.id, clinicId)) return { userId: user.id, status: "member" };
+  if (db.prepare("SELECT 1 FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(user.id, clinicId)) return { userId: user.id, status: "invited" };
+  return { userId: user.id, status: null };
+}
+
+/**
+ * Cadastra um funcionario como convite. Sem conta: cria a conta com a senha inicial e o convite
+ * e aceito no primeiro login. Com conta: a senha continua a dela e ela aceita ao entrar.
+ * O hash da senha e calculado nos dois casos, para o tempo de resposta nao dizer qual foi.
+ */
+export function inviteStaff(db, { clinicId, existingUserId = null, name, email, password, role = "atendente", accesses = "", professionalId = null, invitedBy = null }) {
+  const passwordHash = hashPassword(String(password));
+  const now = new Date().toISOString();
+  let userId = existingUserId;
+  if (!userId) {
+    userId = makeId("usr");
+    db.prepare(`
+      INSERT INTO users (id, name, email, password_hash, role, default_clinic_id, active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(userId, name, email, passwordHash, role === "admin" ? "admin" : "atendente", clinicId, now);
+  }
   db.prepare(`
-    INSERT INTO clinic_invites (user_id, clinic_id, name, email, role, accesses, professional_id, invited_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(user_id, clinic_id) DO UPDATE SET name = excluded.name, email = excluded.email, role = excluded.role,
-      accesses = excluded.accesses, professional_id = excluded.professional_id, invited_by = excluded.invited_by, created_at = excluded.created_at
-  `).run(userId, clinicId, name, email, role === "admin" ? "admin" : "atendente", accesses, professionalId, invitedBy, new Date().toISOString());
+    INSERT INTO clinic_invites (user_id, clinic_id, name, email, role, accesses, professional_id, invited_by, new_account, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(userId, clinicId, name, email, role === "admin" ? "admin" : "atendente", accesses, professionalId, invitedBy, existingUserId ? 0 : 1, now);
+  return userId;
+}
+
+/** Cancela o convite. Conta que nasceu com ele e nunca entrou (sem outra clinica nem convite) some junto. */
+export function cancelInvite(db, userId, clinicId) {
+  const inv = db.prepare("SELECT new_account FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(userId, clinicId);
+  if (!inv) return false;
+  db.prepare("DELETE FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").run(userId, clinicId);
+  const sobrou =
+    db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ?").get(userId) || db.prepare("SELECT 1 FROM clinic_invites WHERE user_id = ?").get(userId);
+  if (inv.new_account && !sobrou) db.prepare("DELETE FROM users WHERE id = ?").run(userId);
+  return true;
+}
+
+/** No login: convites de conta que nasceu com eles valem como aceitos (a pessoa entrou com a senha dada pela clinica). */
+export function acceptNewAccountInvites(db, userId) {
+  for (const i of db.prepare("SELECT clinic_id FROM clinic_invites WHERE user_id = ? AND new_account = 1").all(userId)) {
+    acceptInvite(db, userId, i.clinic_id);
+  }
 }
 
 /** Convites que a propria pessoa ve ao entrar. */
@@ -205,7 +249,7 @@ export function listInvitesForUser(db, userId) {
       FROM clinic_invites i
       JOIN clinics c ON c.id = i.clinic_id
       LEFT JOIN users u ON u.id = i.invited_by
-      WHERE i.user_id = ? AND NOT EXISTS (SELECT 1 FROM clinic_members m WHERE m.user_id = i.user_id AND m.clinic_id = i.clinic_id)
+      WHERE i.user_id = ? AND i.new_account = 0 AND NOT EXISTS (SELECT 1 FROM clinic_members m WHERE m.user_id = i.user_id AND m.clinic_id = i.clinic_id)
       ORDER BY i.created_at
     `)
     .all(userId)
@@ -884,6 +928,7 @@ export function createAuthRouter(db, { rateLimiter = createRateLimiter() } = {})
       db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(password), userRow.id);
     }
 
+    acceptNewAccountInvites(db, userRow.id);
     const { rawToken } = createSession(db, userRow.id, req);
     setSessionCookie(req, res, rawToken);
     audit(db, req, "auth.login", { userId: userRow.id, status: 200 });

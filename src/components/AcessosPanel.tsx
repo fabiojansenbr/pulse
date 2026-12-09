@@ -169,7 +169,7 @@ export const AcessosPanel: React.FC<{
             setNovo(false);
             onNotice(
               "ok",
-              `${primeiro(nome)} cadastrada. Passe o e-mail e a senha inicial para a pessoa. Se ela já tiver conta no Pulso, entra com a senha dela e aceita o convite.`,
+              `Convite criado para ${primeiro(nome)}. Passe o e-mail e a senha inicial: ela entra na equipe no primeiro acesso. Se já tiver conta no Pulso, entra com a senha dela e aceita o convite.`,
             );
             await load();
           }}
@@ -338,7 +338,7 @@ export const AcessosPanel: React.FC<{
 
       {invites.length > 0 && (
         <>
-          <p className="panel-sub">Convites esperando a pessoa aceitar. Ela só entra na equipe depois de aceitar ao entrar no Pulso.</p>
+          <p className="panel-sub">Convites esperando a pessoa entrar no Pulso. Ela aparece na equipe depois disso.</p>
           <ul className="ac-list">
             {invites.map((i) => (
               <li key={i.id} className="ac-item">

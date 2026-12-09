@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import express from "express";
 import fs from "node:fs";
 import path from "node:path";
-import { hasAccess, hasClinicalAccess, inviteToClinic, parseAccesses, ACCESSES } from "./auth.mjs";
+import { cancelInvite, hasAccess, hasClinicalAccess, inviteStaff, parseAccesses, staffEmailStatus, ACCESSES } from "./auth.mjs";
 import { hashPassword, makeId, normalizePhoneDigits, safeJsonParse } from "./db.mjs";
 import { audit } from "./security.mjs";
 import { generatePixQr, makePixTxid } from "./pix.mjs";
@@ -1020,9 +1020,10 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
   const SENHA_MIN = 10;
   const senhaOk = (s) => typeof s === "string" && s.length >= SENHA_MIN && s.length <= 256;
 
-  // Cadastrar funcionário: nome, e-mail, senha inicial e equipes.
-  // E-mail que já tem conta (outra clínica) vira convite: só entra na equipe quando a pessoa aceita.
-  // A resposta é a mesma nos dois casos, para não revelar quem tem conta no Pulso.
+  // Cadastrar funcionário: nome, e-mail, senha inicial e equipes. Todo cadastro vira convite e a
+  // pessoa entra na equipe quando entra no Pulso (conta nova, com a senha inicial) ou quando aceita
+  // (conta que já existe, com a senha dela). Resposta, lista e repetição são iguais nos dois casos,
+  // para a gestão não descobrir quem já tem conta.
   router.post("/acessos", (req, res) => {
     if (!hasAccess(req)) return deny(res, "Só a gestão cadastra funcionários.");
     const name = String(req.body?.name || "").trim().slice(0, 120);
@@ -1038,13 +1039,9 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     if (!senhaOk(password)) {
       return res.status(400).json({ error: `A senha inicial precisa de pelo menos ${SENHA_MIN} caracteres.`, code: "WEAK_PASSWORD" });
     }
-    let user = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
-    if (user && db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ? AND clinic_id = ?").get(user.id, req.clinic.id)) {
-      return res.status(409).json({ error: "Essa pessoa já faz parte da equipe.", code: "ALREADY_MEMBER" });
-    }
-    if (user && db.prepare("SELECT 1 FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(user.id, req.clinic.id)) {
-      return res.status(409).json({ error: "Essa pessoa já tem um convite esperando por ela.", code: "ALREADY_INVITED" });
-    }
+    const atual = staffEmailStatus(db, req.clinic.id, email);
+    if (atual.status === "member") return res.status(409).json({ error: "Essa pessoa já faz parte da equipe.", code: "ALREADY_MEMBER" });
+    if (atual.status === "invited") return res.status(409).json({ error: "Essa pessoa já tem um convite esperando por ela.", code: "ALREADY_INVITED" });
     // Consultório: liga a um cadastro da agenda ou cria um novo, com o nome da pessoa.
     let professionalId = null;
     let professionalCreated = false;
@@ -1057,23 +1054,18 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
       professionalId = out.id;
       professionalCreated = out.created;
     }
-    // Conta que já existe (trabalha em outra clínica): vira convite. A senha continua a dela e
-    // ela só entra nesta equipe quando aceitar ao entrar no Pulso.
-    if (user) {
-      inviteToClinic(db, { userId: user.id, clinicId: req.clinic.id, name, email, role, accesses: list.join(","), professionalId, invitedBy: req.user.id });
-      audit(db, req, "staff.invited", { meta: { userId: user.id, accesses: list } });
-      return res.status(201).json({ ok: true, id: user.id, professionalId, professionalCreated });
-    }
-    const id = makeId("usr");
-    db.prepare(`
-      INSERT INTO users (id, name, email, password_hash, role, default_clinic_id, active, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-    `).run(id, name, email, hashPassword(password), role, req.clinic.id, nowIso());
-    db.prepare(`
-      INSERT INTO clinic_members (user_id, clinic_id, role, accesses, professional_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, req.clinic.id, role, list.join(","), professionalId, nowIso());
-    audit(db, req, "staff.created", { meta: { userId: id, accesses: list } });
+    const id = inviteStaff(db, {
+      clinicId: req.clinic.id,
+      existingUserId: atual.userId,
+      name,
+      email,
+      password,
+      role,
+      accesses: list.join(","),
+      professionalId,
+      invitedBy: req.user.id,
+    });
+    audit(db, req, "staff.invited", { meta: { userId: id, accesses: list } });
     return res.status(201).json({ ok: true, id, professionalId, professionalCreated });
   });
 
@@ -1083,7 +1075,7 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     const inv = db.prepare("SELECT role FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(req.params.userId, req.clinic.id);
     if (!inv) return res.status(404).json({ error: "Convite não encontrado.", code: "NOT_FOUND" });
     if (inv.role === "admin" && req.clinicRole !== "owner") return deny(res, "Só o dono da clínica mexe em convite para a gestão.");
-    db.prepare("DELETE FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").run(req.params.userId, req.clinic.id);
+    cancelInvite(db, req.params.userId, req.clinic.id);
     audit(db, req, "staff.invite_canceled", { meta: { userId: req.params.userId } });
     return res.json({ ok: true });
   });

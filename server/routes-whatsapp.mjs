@@ -149,7 +149,7 @@ export function createWhatsAppAdminRouter(db, wa, ai, team) {
         return res.status(403).json({ error: "Só o dono da clínica cria alguém da gestão.", code: "OWNER_ONLY" });
       }
       const user = team.addMember(req.clinic.id, { ...(req.body || {}), role, invitedBy: req.user.id });
-      audit(db, req, user.invited ? "team.member_invited" : "team.member_added", { meta: { userId: user.id, role } });
+      audit(db, req, "team.member_invited", { meta: { userId: user.id, role } });
       res.status(201).json(teamFor(req));
     } catch (err) {
       sendError(res, err, "Não foi possível adicionar.");

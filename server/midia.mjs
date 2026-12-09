@@ -81,12 +81,20 @@ export function createMidiaRouter(db, { midiaDir }) {
     return `/midia/${pasta}/${nome}`;
   };
 
-  /** Apaga do disco uma foto antiga desta clínica (nunca as fotos padrão em /clinica). */
+  /**
+   * Apaga do disco uma foto antiga desta clínica (nunca as fotos padrão em /clinica).
+   * A URL vem do banco e a gestão pode gravá-la pelo Estúdio, então só vale o formato exato
+   * que o próprio upload gera (/midia/<pasta>/img_<id>.<ext>, sem "..") e o caminho final
+   * tem de ficar dentro da pasta desta clínica.
+   */
   const apagarAntiga = (req, url) => {
     const pasta = req.clinic.id.replace(/[^\w-]/g, "");
-    if (!url || !String(url).startsWith(`/midia/${pasta}/`)) return;
-    const fp = path.resolve(midiaDir, String(url).replace(/^\/midia\//, ""));
-    if (fp.startsWith(path.resolve(midiaDir) + path.sep)) fs.rmSync(fp, { force: true });
+    if (!pasta) return;
+    const m = /^\/midia\/([\w-]+)\/(img_[\w-]+\.(?:jpg|png|webp))$/.exec(String(url || ""));
+    if (!m || m[1] !== pasta) return;
+    const dirClinica = path.resolve(midiaDir, pasta);
+    const fp = path.resolve(dirClinica, m[2]);
+    if (fp.startsWith(dirClinica + path.sep)) fs.rmSync(fp, { force: true });
   };
 
   const negar = (res, msg = "Só a gestão troca as fotos da clínica.") => res.status(403).json({ error: msg, code: "ROLE_FORBIDDEN" });

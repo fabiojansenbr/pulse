@@ -1012,7 +1012,7 @@ export function createPublicRouter(db, { writeLimiter = createRateLimiter({ wind
           code: "ALREADY_CANCELLED",
         });
       }
-      const nextStatus = ["completed", "called", "waiting"].includes(row.status)
+      const nextStatus = ["completed", "called", "waiting", "in_progress", "no_show"].includes(row.status)
         ? row.status
         : "confirmed";
       db.prepare(`
@@ -1058,6 +1058,14 @@ export function createPublicRouter(db, { writeLimiter = createRateLimiter({ wind
         action: "declare_pix",
         depositStatus: nextDeposit,
         message: "Aviso de Pix enviado para a recepcao conferir rapidamente.",
+      });
+    }
+
+    // Cancelar e remarcar pelo link so valem antes do atendimento: consulta encerrada ou em curso fica como esta.
+    if ((action === "reschedule" || action === "cancel") && !["scheduled", "confirmed"].includes(row.status)) {
+      return res.status(409).json({
+        error: "Esta consulta nao pode mais ser alterada pelo link. Fale com a clinica.",
+        code: "INVALID_STATE",
       });
     }
 
@@ -1111,7 +1119,7 @@ export function createPublicRouter(db, { writeLimiter = createRateLimiter({ wind
     }
 
     if (action === "cancel") {
-      const reason = String(req.body?.reason || "").trim();
+      const reason = String(req.body?.reason || "").trim().slice(0, 500);
       const noteLine = `[${nowIso.slice(0, 16)}] Cancelado pelo paciente${reason ? `: ${reason}` : "."}`;
       const nextNotes = row.notes ? `${row.notes}\n${noteLine}` : noteLine;
 

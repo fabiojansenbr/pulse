@@ -406,6 +406,22 @@ CREATE TABLE IF NOT EXISTS clinic_members (
   PRIMARY KEY (user_id, clinic_id)
 );
 
+-- Todo cadastro de funcionario vira convite: so vira membro quando a pessoa entra e aceita.
+-- new_account = 1: a conta nasceu com o convite (senha dada pela gestao) e o aceite e o primeiro login.
+CREATE TABLE IF NOT EXISTS clinic_invites (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  clinic_id TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'atendente',
+  accesses TEXT NOT NULL DEFAULT '',
+  professional_id TEXT DEFAULT NULL,
+  invited_by TEXT DEFAULT NULL,
+  new_account INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, clinic_id)
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id TEXT PRIMARY KEY,
   user_id TEXT DEFAULT NULL,
@@ -611,6 +627,7 @@ export const TABLE_NAMES = [
   "sessions",
   "api_keys",
   "clinic_members",
+  "clinic_invites",
   "audit_log",
   "wa_connections",
   "wa_contacts",

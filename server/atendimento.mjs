@@ -12,8 +12,7 @@ import { parseAccesses } from "./auth.mjs";
  * nem para a IA (o historico da IA so le 'in' e 'out').
  */
 import crypto from "node:crypto";
-import { hashPassword } from "./db.mjs";
-import { addClinicMember } from "./auth.mjs";
+import { inviteStaff, staffEmailStatus } from "./auth.mjs";
 
 export const TEAM_DEFAULTS = {
   autoAssign: "off", // off | balanced
@@ -187,30 +186,25 @@ export function createAtendimentoService(db, wa, { ai = null } = {}) {
     return Object.assign(new Error(message), { status, code });
   }
 
-  /** Cria o login de um atendente (ou liga um usuario que ja existe) nesta clinica. */
-  function addMember(clinicId, { name, email, password, role = "atendente" }) {
+  /**
+   * Cadastra um atendente nesta clinica como convite (ver inviteStaff): conta nova entra no primeiro
+   * login, conta que ja existe entra quando aceitar. Resposta e lista iguais nos dois casos, para a
+   * gestao nao descobrir quem ja tem conta no Pulso.
+   */
+  function addMember(clinicId, { name, email, password, role = "atendente", invitedBy = null }) {
     const cleanEmail = normalizeEmail(email);
     const cleanName = String(name || "").trim().slice(0, 120);
     if (!MEMBER_ROLES.has(role) || role === "owner") throw fail(400, "Papel inválido.", "INVALID_ROLE");
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) throw fail(400, "E-mail inválido.", "INVALID_EMAIL");
-    let user = db.prepare("SELECT id, name FROM users WHERE email = ?").get(cleanEmail);
-    if (!user) {
-      if (!cleanName) throw fail(400, "Informe o nome.", "INVALID_NAME");
-      if (String(password || "").length < 10) {
-        throw fail(400, "A senha inicial precisa de pelo menos 10 caracteres.", "WEAK_PASSWORD");
-      }
-      const id = newId("usr");
-      const clinic = db.prepare("SELECT id FROM clinics WHERE id = ?").get(clinicId);
-      db.prepare(`
-        INSERT INTO users (id, name, email, password_hash, role, default_clinic_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(id, cleanName, cleanEmail, hashPassword(String(password)), role, clinic?.id || null, nowIso());
-      user = { id, name: cleanName };
-    } else if (memberRole(clinicId, user.id)) {
-      throw fail(409, "Essa pessoa já faz parte da equipe.", "ALREADY_MEMBER");
+    if (!cleanName) throw fail(400, "Informe o nome.", "INVALID_NAME");
+    if (String(password || "").length < 10) {
+      throw fail(400, "A senha inicial precisa de pelo menos 10 caracteres.", "WEAK_PASSWORD");
     }
-    addClinicMember(db, user.id, clinicId, role);
-    return user;
+    const atual = staffEmailStatus(db, clinicId, cleanEmail);
+    if (atual.status === "member") throw fail(409, "Essa pessoa já faz parte da equipe.", "ALREADY_MEMBER");
+    if (atual.status === "invited") throw fail(409, "Essa pessoa já tem um convite esperando por ela.", "ALREADY_INVITED");
+    const id = inviteStaff(db, { clinicId, existingUserId: atual.userId, name: cleanName, email: cleanEmail, password, role, invitedBy });
+    return { id, name: cleanName };
   }
 
   function removeMember(clinicId, userId, byUserId) {

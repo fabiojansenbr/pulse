@@ -147,11 +147,21 @@ export interface ClinicBrief {
   pixCity?: string;
 }
 
+/** Convite para trabalhar em outra clínica: a própria pessoa aceita ou recusa ao entrar. */
+export interface ClinicInvite {
+  clinicId: string;
+  clinicName: string;
+  invitedBy: string | null;
+  accesses: string[];
+  createdAt: string;
+}
+
 export interface AuthMeResponse {
   authenticated: boolean;
   user: AuthUser | null;
   clinics?: ClinicBrief[];
   activeClinicId?: string | null;
+  invites?: ClinicInvite[];
   needsSetup: boolean;
   setupTokenRequired?: boolean;
   demoAvailable: boolean;
@@ -306,6 +316,16 @@ export interface MemberAccess {
   role: string;
   accesses: string[];
   professionalId: string | null;
+}
+
+/** Convite que espera a pessoa aceitar (nome e e-mail como a gestão digitou). */
+export interface PendingInvite {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  accesses: string[];
+  createdAt: string;
 }
 
 export interface AdminContextResponse {
@@ -1678,6 +1698,12 @@ export const api = {
         body: data,
         includeClinic: false,
       }),
+    responderConvite: (clinicId: string, acao: "aceitar" | "recusar") =>
+      request<AuthMeResponse>(`/api/auth/convites/${encodeURIComponent(clinicId)}/${acao}`, {
+        method: "POST",
+        body: {},
+        includeClinic: false,
+      }),
   },
 
   whatsapp: {
@@ -1903,7 +1929,7 @@ export const api = {
     avaliarExame: (id: string, body: { resultNote: string; recado: string; acao: "entregar" | "agendar_retorno" }) =>
       request<{ exam: Exame }>(`/api/admin/exames/${encodeURIComponent(id)}/avaliar`, { method: "POST", body }),
     exameEntregue: (id: string) => request<{ exam: Exame }>(`/api/admin/exames/${encodeURIComponent(id)}/entregue`, { method: "POST", body: {} }),
-    acessos: () => request<{ members: MemberAccess[]; professionals: { id: string; name: string; role: string; linkedUserId?: string | null }[] }>("/api/admin/acessos"),
+    acessos: () => request<{ members: MemberAccess[]; invites?: PendingInvite[]; professionals: { id: string; name: string; role: string; linkedUserId?: string | null }[] }>("/api/admin/acessos"),
     salvarAcessos: (userId: string, body: { accesses: string[]; professionalId?: string | null }) =>
       request<{ ok: boolean; professionalCreated?: boolean }>(`/api/admin/acessos/${encodeURIComponent(userId)}`, { method: "PUT", body }),
     /** professionalId "new" ou vazio com a equipe Consultório: o cadastro da agenda nasce junto. */
@@ -1920,6 +1946,8 @@ export const api = {
       request<{ ok: boolean }>(`/api/admin/acessos/${encodeURIComponent(userId)}/senha`, { method: "PUT", body: { password } }),
     apagarFuncionario: (userId: string) =>
       request<{ ok: boolean; deactivated: boolean }>(`/api/admin/acessos/${encodeURIComponent(userId)}`, { method: "DELETE" }),
+    cancelarConvite: (userId: string) =>
+      request<{ ok: boolean }>(`/api/admin/acessos/convites/${encodeURIComponent(userId)}`, { method: "DELETE" }),
   },
 
   admin: {

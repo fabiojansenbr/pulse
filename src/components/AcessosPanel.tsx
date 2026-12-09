@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Eye, KeyRound, Loader2, Save, Trash2, UserPlus, X } from "lucide-react";
-import { api, ApiError, type MemberAccess } from "../lib/api";
+import { api, ApiError, type MemberAccess, type PendingInvite } from "../lib/api";
 import { SPACES, type Access } from "../lib/spaces";
 import { startVerComo } from "../lib/ver-como";
 
@@ -29,6 +29,7 @@ export const AcessosPanel: React.FC<{
   onNotice: (tone: "ok" | "err", text: string) => void;
 }> = ({ clinicId, meId, isOwner = false, onNotice }) => {
   const [members, setMembers] = useState<MemberAccess[] | null>(null);
+  const [invites, setInvites] = useState<PendingInvite[]>([]);
   const [profs, setProfs] = useState<Prof[]>([]);
   const [draft, setDraft] = useState<Record<string, { accesses: Access[]; professionalId: string }>>({});
   const [saving, setSaving] = useState<string | null>(null);
@@ -42,6 +43,7 @@ export const AcessosPanel: React.FC<{
     try {
       const r = await api.fila.acessos();
       setMembers(r.members);
+      setInvites(r.invites || []);
       setProfs(r.professionals);
       const d: typeof draft = {};
       for (const m of r.members) d[m.id] = { accesses: m.accesses as Access[], professionalId: m.professionalId || "" };
@@ -124,6 +126,19 @@ export const AcessosPanel: React.FC<{
     }
   };
 
+  const cancelarConvite = async (i: PendingInvite) => {
+    setSaving(i.id);
+    try {
+      await api.fila.cancelarConvite(i.id);
+      onNotice("ok", `Convite de ${primeiro(i.name)} cancelado.`);
+      await load();
+    } catch (err) {
+      onNotice("err", err instanceof ApiError ? err.message : "Não deu certo.");
+    } finally {
+      setSaving(null);
+    }
+  };
+
   const verComo = (access: "recepcao" | "enfermagem" | "profissional") => {
     if (!clinicId) return;
     startVerComo({ clinicId, access, professionalId: access === "profissional" ? verProf || profs[0]?.id || null : null });
@@ -152,7 +167,10 @@ export const AcessosPanel: React.FC<{
           onCancel={() => setNovo(false)}
           onDone={async (nome) => {
             setNovo(false);
-            onNotice("ok", `${primeiro(nome)} cadastrada. Passe o e-mail e a senha inicial para a pessoa.`);
+            onNotice(
+              "ok",
+              `Convite criado para ${primeiro(nome)}. Passe o e-mail e a senha inicial: ela entra na equipe no primeiro acesso. Se já tiver conta no Pulso, entra com a senha dela e aceita o convite.`,
+            );
             await load();
           }}
           onError={(t) => onNotice("err", t)}
@@ -317,6 +335,40 @@ export const AcessosPanel: React.FC<{
           );
         })}
       </ul>
+
+      {invites.length > 0 && (
+        <>
+          <p className="panel-sub">Convites esperando a pessoa entrar no Pulso. Ela aparece na equipe depois disso.</p>
+          <ul className="ac-list">
+            {invites.map((i) => (
+              <li key={i.id} className="ac-item">
+                <div className="ac-row">
+                  <span className="ac-who">
+                    <strong>{i.name}</strong>
+                    <span>{i.email} · convite pendente</span>
+                  </span>
+                  <div className="ac-chips" aria-label={`Equipes do convite de ${i.name}`}>
+                    {ORDER.filter((a) => i.accesses.includes(a)).map((a) => (
+                      <span key={a} className={`ac-chip c-${SPACES[a].color} is-on`}>
+                        <span className="px-space-dot" aria-hidden="true" />
+                        {SPACES[a].label}
+                      </span>
+                    ))}
+                  </div>
+                  <span className="ac-prof ac-prof-empty" />
+                  <div className="ac-actions">
+                    {(i.role !== "admin" || isOwner) && (
+                      <button type="button" className="btn btn-ghost btn-sm ac-danger" disabled={saving === i.id} onClick={() => void cancelarConvite(i)}>
+                        <X size={14} /> Cancelar convite
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
 
       <div className="ac-ver">
         <div>

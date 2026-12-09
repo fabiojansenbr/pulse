@@ -132,7 +132,7 @@ export const TeamPanel: React.FC<{ clinicId?: string; onNotice: (tone: "ok" | "e
             className="tm-add"
             onSubmit={async (e) => {
               e.preventDefault();
-              const ok = await act(() => api.whatsapp.addTeamMember(newMember), "Pessoa adicionada. Passe o e-mail e a senha inicial para ela.");
+              const ok = await act(() => api.whatsapp.addTeamMember(newMember), "Convite criado. Passe o e-mail e a senha inicial: a pessoa aparece na equipe no primeiro acesso. Se já tiver conta no Pulso, entra com a senha dela e aceita o convite.");
               if (ok) setNewMember({ name: "", email: "", password: "", role: "atendente" });
             }}
           >

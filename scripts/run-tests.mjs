@@ -747,6 +747,49 @@ try {
     assert.ok(denied >= 8, "Tentativas de invasao precisam ficar na auditoria");
   });
 
+  await test("Seguranca: Modo Agencia so lista e clona clinica em que o usuario tem gestao", async () => {
+    const donoA = createUserWithClinic("dono-a-agencia@teste.com", "senha-do-dono-a-123");
+    const donoB = createUserWithClinic("dono-b-agencia@teste.com", "senha-do-dono-b-123");
+    const now = new Date().toISOString();
+    // Clinica B adiciona o dono de A como recepcao.
+    db.prepare(
+      "INSERT INTO clinic_members (user_id, clinic_id, role, accesses, created_at) VALUES (?, ?, 'atendente', 'recepcao', ?)",
+    ).run(donoA.userId, donoB.clinicId, now);
+    db.prepare("UPDATE clinics SET pix_key = ? WHERE id = ?").run("pix-secreto-da-b@teste.com", donoB.clinicId);
+    db.prepare(
+      "INSERT INTO professionals (id, clinic_id, name, role, commission_pct, created_at) VALUES (?, ?, ?, 'Medica', 73.5, ?)",
+    ).run(`pro_${crypto.randomBytes(6).toString("hex")}`, donoB.clinicId, "Dra. Comissao Secreta B", now);
+
+    const login = await loginAs("dono-a-agencia@teste.com", "senha-do-dono-a-123");
+    assert.equal(login.status, 200, JSON.stringify(login.json));
+    const H = { Cookie: login.cookie, "X-Clinic-Id": donoA.clinicId };
+
+    const agency = await httpJson("/api/admin/agency/clinics", { headers: H });
+    assert.equal(agency.status, 200, JSON.stringify(agency.json));
+    assert.ok(agency.json.clinics.some((c) => c.id === donoA.clinicId), "A clinica da qual e dono continua listada");
+    assert.ok(
+      agency.json.clinics.every((c) => c.id !== donoB.clinicId),
+      "Clinica em que o usuario e so recepcao nao pode aparecer no Modo Agencia",
+    );
+    assert.ok(!JSON.stringify(agency.json).includes("pix-secreto-da-b"), "Chave Pix de B nao pode vazar");
+
+    const clone = await httpJson("/api/admin/agency/clinics/clone", {
+      method: "POST",
+      headers: { ...H, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Clone da B", sourceClinicId: donoB.clinicId, cloneSampleData: true }),
+    });
+    assert.equal(clone.status, 201, JSON.stringify(clone.json));
+    assert.notEqual(clone.json.clonedFrom, donoB.clinicId, "Nao pode clonar clinica em que e so recepcao");
+    const clonedProfs = db
+      .prepare("SELECT name, commission_pct FROM professionals WHERE clinic_id = ?")
+      .all(clone.json.clinic.id);
+    assert.ok(
+      clonedProfs.every((p) => p.name !== "Dra. Comissao Secreta B" && p.commission_pct !== 73.5),
+      "Comissoes de B nao podem aparecer na clinica nova",
+    );
+    assert.notEqual(clone.json.clinic.pixKey, "pix-secreto-da-b@teste.com");
+  });
+
   await test("Seguranca: CSRF de outro site e bloqueado, mesma origem passa", async () => {
     const evil = await httpJson("/api/admin/api-keys", {
       method: "POST",

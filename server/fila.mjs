@@ -176,7 +176,7 @@ const FILA_SELECT = `
   SELECT a.*, p.name AS patient_name, p.phone AS patient_phone, p.allergies AS patient_allergies,
          pr.name AS professional_name, pr.room_name AS professional_room, s.name AS service_name,
          (SELECT COALESCE(SUM(t.amount_cents), 0) FROM transactions t
-           WHERE t.appointment_id = a.id AND t.type = 'income' AND t.status = 'paid') AS paid_cents
+           WHERE t.appointment_id = a.id AND t.clinic_id = a.clinic_id AND t.type = 'income' AND t.status = 'paid') AS paid_cents
   FROM appointments a
   LEFT JOIN patients p ON p.id = a.patient_id
   LEFT JOIN professionals pr ON pr.id = a.professional_id
@@ -539,7 +539,7 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     if (tipo === "encaminhar") {
       addTask(req.clinic.id, { ...base, kind: "encaminhamento", title: `Encaminhamento: ${encaminhamento}`, detail: recado, dueDate: today });
     }
-    const paid = db.prepare("SELECT COALESCE(SUM(amount_cents), 0) AS v FROM transactions WHERE appointment_id = ? AND type = 'income' AND status = 'paid'").get(a.id).v;
+    const paid = db.prepare("SELECT COALESCE(SUM(amount_cents), 0) AS v FROM transactions WHERE appointment_id = ? AND clinic_id = ? AND type = 'income' AND status = 'paid'").get(a.id, req.clinic.id).v;
     const depositPaid = a.deposit_status === "paid" ? a.deposit_cents : 0;
     const due = Math.max(0, (a.price_cents || 0) - paid - depositPaid);
     if (due > 0 && body.cobrar !== false) {

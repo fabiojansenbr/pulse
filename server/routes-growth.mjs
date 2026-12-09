@@ -1078,6 +1078,17 @@ async function createStandalonePixCharge(db, clinic, body = {}) {
     }
   }
 
+  // Consulta e proposta também precisam ser desta clínica: confirm-deposit, a fila e o aceite
+  // de proposta procuram lançamentos por esses ids.
+  for (const [table, value, label] of [
+    ["appointments", appointmentId, "Consulta informada"],
+    ["proposals", proposalId, "Proposta informada"],
+  ]) {
+    if (value && !db.prepare(`SELECT 1 FROM ${table} WHERE id = ? AND clinic_id = ? LIMIT 1`).get(value, clinic.id)) {
+      return { error: `${label} não encontrada nesta clínica.`, status: 404 };
+    }
+  }
+
   const txid = makePixTxid("PIX");
   const pix = await generatePixQr({
     key: clinic.pix_key,

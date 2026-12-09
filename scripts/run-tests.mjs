@@ -627,6 +627,71 @@ try {
     assert.equal(leaked, false, "Paciente da Clinica A jamais pode aparecer na Clinica B");
   });
 
+  await test("Segurança/cobrança Pix avulsa: clínica A não cobra com consulta ou proposta da clínica B e registro plantado não atrapalha B", async () => {
+    const HA = { "Content-Type": "application/json", Cookie: adminCookie, "X-Clinic-Id": clinicA.id };
+    const HB = { "Content-Type": "application/json", Cookie: adminCookie, "X-Clinic-Id": clinicB.id };
+    const nowIso = new Date().toISOString();
+    const sfx = crypto.randomBytes(4).toString("hex");
+    const patB = `pat_pixb_${sfx}`;
+    const profB = `prof_pixb_${sfx}`;
+    const aptB = `apt_pixb_${sfx}`;
+    db.prepare("INSERT INTO patients (id, clinic_id, name, phone, created_at, updated_at) VALUES (?, ?, 'Paciente Pix B', '11977770000', ?, ?)").run(patB, clinicB.id, nowIso, nowIso);
+    db.prepare("INSERT INTO professionals (id, clinic_id, name, role, created_at) VALUES (?, ?, 'Dra. Pix B', 'Clínica', ?)").run(profB, clinicB.id, nowIso);
+    const startsAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    db.prepare(`INSERT INTO appointments (id, clinic_id, patient_id, professional_id, starts_at, ends_at, price_cents, deposit_cents, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 20000, 5000, ?, ?)`).run(aptB, clinicB.id, patB, profB, startsAt, startsAt, nowIso, nowIso);
+    const prop = await httpJson(`/api/admin/patients/${patB}/proposals`, {
+      method: "POST",
+      headers: HB,
+      body: JSON.stringify({ title: "Plano B", totalCents: 100000, depositCents: 20000, items: [{ name: "Item", qty: 1, unitPriceCents: 100000 }] }),
+    });
+    assert.equal(prop.status, 201, JSON.stringify(prop.json));
+    const propB = prop.json.proposal;
+
+    // 1) A criação da cobrança recusa consulta e proposta de outra clínica.
+    const pixApt = await httpJson("/api/admin/finance/pix-charge", { method: "POST", headers: HA, body: JSON.stringify({ amountCents: 100, appointmentId: aptB, category: "sinal_pix" }) });
+    assert.equal(pixApt.status, 404, JSON.stringify(pixApt.json));
+    const pixProp = await httpJson("/api/admin/finance/pix-charge", { method: "POST", headers: HA, body: JSON.stringify({ amountCents: 100, proposalId: propB.id }) });
+    assert.equal(pixProp.status, 404, JSON.stringify(pixProp.json));
+    assert.equal(
+      db.prepare("SELECT COUNT(*) AS n FROM transactions WHERE clinic_id = ? AND (appointment_id = ? OR proposal_id = ?)").get(clinicA.id, aptB, propB.id).n,
+      0,
+      "Nada gravado na clínica A com ids da clínica B",
+    );
+
+    // 2) Registros já plantados antes da correção não são lidos pela clínica B.
+    const plantApt = `tx_plant_apt_${sfx}`;
+    const plantProp = `tx_plant_prp_${sfx}`;
+    const plant = db.prepare(`INSERT INTO transactions (id, clinic_id, appointment_id, proposal_id, type, category, description, amount_cents, method, status, due_date, created_at)
+      VALUES (?, ?, ?, ?, 'income', ?, 'plantado', 100, 'pix', ?, ?, ?)`);
+    plant.run(plantApt, clinicA.id, aptB, null, "sinal_pix", "pending", nowIso.slice(0, 10), nowIso);
+    plant.run(plantProp, clinicA.id, null, propB.id, "cobranca_pix", "paid", nowIso.slice(0, 10), nowIso);
+
+    const dep = await httpJson(`/api/admin/appointments/${aptB}/confirm-deposit`, { method: "POST", headers: HB, body: "{}" });
+    assert.equal(dep.status, 200, JSON.stringify(dep.json));
+    assert.equal(db.prepare("SELECT status FROM transactions WHERE id = ?").get(plantApt).status, "pending", "Registro da clínica A não é baixado pelo sinal da B");
+    const sinalB = db.prepare("SELECT status, amount_cents FROM transactions WHERE clinic_id = ? AND appointment_id = ? AND category = 'sinal_pix'").get(clinicB.id, aptB);
+    assert.ok(sinalB, "O sinal da B entra no caixa da B");
+    assert.equal(sinalB.status, "paid");
+
+    // A fila da B soma só o que entrou na B.
+    db.prepare("UPDATE transactions SET status = 'paid' WHERE id = ?").run(plantApt);
+    const day = startsAt.slice(0, 10);
+    const fila = await httpJson(`/api/admin/fila?date=${day}`, { headers: HB });
+    assert.equal(fila.status, 200, JSON.stringify(fila.json));
+    const item = fila.json.items.find((x) => x.id === aptB);
+    assert.ok(item, "Consulta da B aparece na fila da B");
+    assert.equal(item.paidCents, sinalB.amount_cents, "Pago pela consulta não inclui o registro da clínica A");
+
+    // Aceite da proposta da B lança a entrada na B mesmo com registro plantado na A.
+    const accept = await httpJson(`/api/public/proposal/${propB.token || propB.publicToken}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "accept" }) });
+    assert.equal(accept.status, 200, JSON.stringify(accept.json));
+    assert.ok(
+      db.prepare("SELECT 1 FROM transactions WHERE clinic_id = ? AND proposal_id = ?").get(clinicB.id, propB.id),
+      "Entrada da proposta aceita fica na clínica B",
+    );
+  });
+
   await test("API v1: cria chave pls_live_, autentica via Bearer e executa endpoints v1", async () => {
     const keyRes = await httpJson("/api/admin/api-keys", {
       method: "POST",

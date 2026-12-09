@@ -1534,6 +1534,16 @@ try {
       assert.ok(!anaList.some((c) => c.id === c1.id), "Nem aparece na lista da Ana");
       const anaSend = await httpJson(`/api/admin/whatsapp/conversations/${c1.id}/messages`, { method: "POST", headers: HA, body: JSON.stringify({ text: "oi" }) });
       assert.equal(anaSend.status, 404, "Nem manda mensagem");
+      // Nem "cria" a conversa pelo telefone para ver os dados dela ou trocar o paciente vinculado.
+      const patientBefore = db.prepare("SELECT patient_id FROM wa_contacts WHERE id = ?").get(c1.id).patient_id;
+      const otherPatient = db.prepare("SELECT id FROM patients WHERE clinic_id = ? AND id IS NOT ? LIMIT 1").get(clinicA.id, patientBefore);
+      const anaCreate = await httpJson("/api/admin/whatsapp/conversations", { method: "POST", headers: HA, body: JSON.stringify({ phone: "11933332222", patientId: otherPatient.id }) });
+      assert.equal(anaCreate.status, 404, "Criar conversa com telefone de outro setor: nao existe");
+      assert.equal(anaCreate.json.conversation, undefined, "Sem dados da conversa de outro setor");
+      assert.equal(db.prepare("SELECT patient_id FROM wa_contacts WHERE id = ?").get(c1.id).patient_id, patientBefore, "Paciente vinculado nao muda");
+      const ownerCreate = await httpJson("/api/admin/whatsapp/conversations", { method: "POST", headers: H, body: JSON.stringify({ phone: "11933332222" }) });
+      assert.equal(ownerCreate.status, 201, "Gestao continua abrindo a conversa existente");
+      assert.equal(ownerCreate.json.conversation.id, c1.id);
       const anaTeam = (await httpJson("/api/admin/whatsapp/team", { headers: { Cookie: anaCookie } })).json;
       assert.equal(anaTeam.seesAll, false);
       assert.ok(!anaTeam.visibleDepartmentIds.includes(fin.id));

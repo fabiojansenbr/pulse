@@ -387,6 +387,8 @@ export function createWhatsAppAdminRouter(db, wa, ai, team) {
       }
       const normalized = digits.length <= 11 ? `55${digits}` : digits;
       const contact = wa.upsertContact(req.clinic.id, { phone: normalized, name });
+      // Conversa que ja existe em setor fora do alcance de quem pede: "nao existe" (igual a getContact).
+      if (!getContact(req, contact.id)) return notFound(res);
       if (patientId) db.prepare("UPDATE wa_contacts SET patient_id = ? WHERE id = ?").run(patientId, contact.id);
       res.status(201).json({ conversation: formatContact(fullContact(contact.id)) });
     } catch (err) {

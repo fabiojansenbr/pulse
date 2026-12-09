@@ -2125,10 +2125,10 @@ export function createAdminRouter(db) {
     const existingTx = db
       .prepare(`
         SELECT id FROM transactions
-        WHERE appointment_id = ? AND category = 'sinal_pix'
+        WHERE appointment_id = ? AND clinic_id = ? AND category = 'sinal_pix'
         ORDER BY created_at DESC LIMIT 1
       `)
-      .get(current.id);
+      .get(current.id, clinic.id);
 
     if (existingTx) {
       db.prepare(`
@@ -3353,8 +3353,8 @@ export function createAdminRouter(db) {
       );
 
       const existingTx = db
-        .prepare("SELECT id FROM transactions WHERE proposal_id = ? LIMIT 1")
-        .get(current.id);
+        .prepare("SELECT id FROM transactions WHERE proposal_id = ? AND clinic_id = ? LIMIT 1")
+        .get(current.id, clinic.id);
       if (!existingTx) {
         db.prepare(`
           INSERT INTO transactions (

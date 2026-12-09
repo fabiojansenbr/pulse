@@ -1527,8 +1527,8 @@ export function createPublicRouter(db, { writeLimiter = createRateLimiter({ wind
         }
 
         const existingTx = db
-          .prepare("SELECT id FROM transactions WHERE proposal_id = ? LIMIT 1")
-          .get(row.id);
+          .prepare("SELECT id FROM transactions WHERE proposal_id = ? AND clinic_id = ? LIMIT 1")
+          .get(row.id, row.clinic_id);
         if (!existingTx && pixAmount > 0) {
           db.prepare(`
             INSERT INTO transactions (

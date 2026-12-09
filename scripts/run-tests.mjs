@@ -2477,6 +2477,27 @@ try {
     const del = await httpJson("/api/admin/midia", { method: "DELETE", headers: H, body: JSON.stringify({ alvo: "galeria", url: gal.json.url }) });
     assert.ok(!del.json.gallery.some((g) => g.url === gal.json.url));
     assert.equal((await fetch(`${BASE}${gal.json.url}`)).status, 404);
+    // Uma URL com "../" gravada pelo Estúdio não apaga a foto de outra clínica.
+    const pastaA = clinicA.id.replace(/[^\w-]/g, "");
+    const pastaB = clinicB.id.replace(/[^\w-]/g, "");
+    const dirB = path.join(tmpWaDir, "midia", pastaB);
+    fs.mkdirSync(dirB, { recursive: true });
+    const fotoB = path.join(dirB, "img_vitima.png");
+    fs.writeFileSync(fotoB, Buffer.from(png, "base64"));
+    const urlTrav = `/midia/${pastaA}/../${pastaB}/img_vitima.png`;
+    const st = await httpJson("/api/admin/studio/clinic", { method: "PUT", headers: H, body: JSON.stringify({ gallery: [{ url: urlTrav }], heroImage: urlTrav }) });
+    assert.equal(st.status, 200, JSON.stringify(st.json));
+    const delTrav = await httpJson("/api/admin/midia", { method: "DELETE", headers: H, body: JSON.stringify({ alvo: "galeria", url: urlTrav }) });
+    assert.equal(delTrav.status, 200, JSON.stringify(delTrav.json));
+    assert.ok(fs.existsSync(fotoB), "DELETE da galeria não apaga a foto da outra clínica");
+    const capaTrav = await httpJson("/api/admin/midia", { method: "POST", headers: H, body: JSON.stringify({ alvo: "capa", file }) });
+    assert.equal(capaTrav.status, 201, JSON.stringify(capaTrav.json));
+    assert.ok(fs.existsSync(fotoB), "Trocar a capa não apaga a foto da outra clínica");
+    // Trocar a capa de novo continua apagando a capa antiga da própria clínica.
+    const capaAntiga = path.join(tmpWaDir, "midia", capaTrav.json.url.replace(/^\/midia\//, ""));
+    assert.ok(fs.existsSync(capaAntiga));
+    await httpJson("/api/admin/midia", { method: "POST", headers: H, body: JSON.stringify({ alvo: "capa", file }) });
+    assert.ok(!fs.existsSync(capaAntiga), "A capa antiga da própria clínica sai do disco");
     // Recepção não troca foto da clínica, mas troca a própria.
     const rita = await loginAs("rita@clinica-a.com", "senha-inicial-forte");
     const RH = { "Content-Type": "application/json", Cookie: rita.cookie };

@@ -15,6 +15,7 @@ import { AdminShell, type AdminShellBadges } from "./components/AdminShell";
 import { AuthGate } from "./components/AuthGate";
 import { PulsoLogo } from "./components/PulsoLogo";
 import { PrimeiroAcesso } from "./components/PrimeiroAcesso";
+import { ConvitesPendentes } from "./components/ConvitesPendentes";
 import type { PrimeiroAcesso as PrimeiroAcessoStatus } from "./lib/api";
 import { ClinicLandingPage } from "./pages/ClinicLandingPage";
 
@@ -373,6 +374,15 @@ export const App: React.FC = () => {
             Sair do modo visitante
           </button>
         </div>
+      )}
+      {auth.invites && auth.invites.length > 0 && (
+        <ConvitesPendentes
+          invites={auth.invites}
+          onRespondido={async (payload, aceitouClinicId) => {
+            setAuth((prev) => (prev ? { ...prev, ...payload } : payload));
+            if (aceitouClinicId) await loadAdminState(aceitouClinicId);
+          }}
+        />
       )}
       {adminError && (
         <div className="auth-error" role="alert">

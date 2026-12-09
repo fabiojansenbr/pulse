@@ -13,7 +13,7 @@ import { parseAccesses } from "./auth.mjs";
  */
 import crypto from "node:crypto";
 import { hashPassword } from "./db.mjs";
-import { addClinicMember } from "./auth.mjs";
+import { addClinicMember, inviteToClinic } from "./auth.mjs";
 
 export const TEAM_DEFAULTS = {
   autoAssign: "off", // off | balanced
@@ -187,18 +187,22 @@ export function createAtendimentoService(db, wa, { ai = null } = {}) {
     return Object.assign(new Error(message), { status, code });
   }
 
-  /** Cria o login de um atendente (ou liga um usuario que ja existe) nesta clinica. */
-  function addMember(clinicId, { name, email, password, role = "atendente" }) {
+  /**
+   * Cria o login de um atendente nesta clinica. Se o e-mail ja tem conta (outra clinica), vira convite:
+   * a pessoa so entra na equipe quando aceitar. Nome e senha sao conferidos sempre, para a resposta
+   * nao revelar quem ja tem conta.
+   */
+  function addMember(clinicId, { name, email, password, role = "atendente", invitedBy = null }) {
     const cleanEmail = normalizeEmail(email);
     const cleanName = String(name || "").trim().slice(0, 120);
     if (!MEMBER_ROLES.has(role) || role === "owner") throw fail(400, "Papel inválido.", "INVALID_ROLE");
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) throw fail(400, "E-mail inválido.", "INVALID_EMAIL");
+    if (!cleanName) throw fail(400, "Informe o nome.", "INVALID_NAME");
+    if (String(password || "").length < 10) {
+      throw fail(400, "A senha inicial precisa de pelo menos 10 caracteres.", "WEAK_PASSWORD");
+    }
     let user = db.prepare("SELECT id, name FROM users WHERE email = ?").get(cleanEmail);
     if (!user) {
-      if (!cleanName) throw fail(400, "Informe o nome.", "INVALID_NAME");
-      if (String(password || "").length < 10) {
-        throw fail(400, "A senha inicial precisa de pelo menos 10 caracteres.", "WEAK_PASSWORD");
-      }
       const id = newId("usr");
       const clinic = db.prepare("SELECT id FROM clinics WHERE id = ?").get(clinicId);
       db.prepare(`
@@ -208,6 +212,9 @@ export function createAtendimentoService(db, wa, { ai = null } = {}) {
       user = { id, name: cleanName };
     } else if (memberRole(clinicId, user.id)) {
       throw fail(409, "Essa pessoa já faz parte da equipe.", "ALREADY_MEMBER");
+    } else {
+      inviteToClinic(db, { userId: user.id, clinicId, name: cleanName, email: cleanEmail, role, invitedBy });
+      return { id: user.id, name: cleanName, invited: true };
     }
     addClinicMember(db, user.id, clinicId, role);
     return user;

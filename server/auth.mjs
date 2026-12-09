@@ -181,6 +181,62 @@ export function listClinicsForUser(db, userId) {
     }));
 }
 
+// ---------------------------------------------------------------------------
+// Convites: a gestao de uma clinica nao poe a conta de outra pessoa na equipe sozinha.
+// Quem ja tem conta so vira membro quando aceita o convite ao entrar.
+// ---------------------------------------------------------------------------
+
+/** Cria (ou renova) o convite. Nao mexe em clinic_members: ate aceitar, a pessoa nao e da equipe. */
+export function inviteToClinic(db, { userId, clinicId, name = "", email = "", role = "atendente", accesses = "", professionalId = null, invitedBy = null }) {
+  db.prepare(`
+    INSERT INTO clinic_invites (user_id, clinic_id, name, email, role, accesses, professional_id, invited_by, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, clinic_id) DO UPDATE SET name = excluded.name, email = excluded.email, role = excluded.role,
+      accesses = excluded.accesses, professional_id = excluded.professional_id, invited_by = excluded.invited_by, created_at = excluded.created_at
+  `).run(userId, clinicId, name, email, role === "admin" ? "admin" : "atendente", accesses, professionalId, invitedBy, new Date().toISOString());
+}
+
+/** Convites que a propria pessoa ve ao entrar. */
+export function listInvitesForUser(db, userId) {
+  if (!userId) return [];
+  return db
+    .prepare(`
+      SELECT i.clinic_id, i.role, i.accesses, i.professional_id, i.created_at, c.name AS clinic_name, u.name AS invited_by_name
+      FROM clinic_invites i
+      JOIN clinics c ON c.id = i.clinic_id
+      LEFT JOIN users u ON u.id = i.invited_by
+      WHERE i.user_id = ? AND NOT EXISTS (SELECT 1 FROM clinic_members m WHERE m.user_id = i.user_id AND m.clinic_id = i.clinic_id)
+      ORDER BY i.created_at
+    `)
+    .all(userId)
+    .map((i) => ({
+      clinicId: i.clinic_id,
+      clinicName: i.clinic_name,
+      invitedBy: i.invited_by_name || null,
+      accesses: [...parseAccesses(i.accesses, i.role, i.professional_id)],
+      createdAt: i.created_at,
+    }));
+}
+
+/** Aceita: vira membro com as equipes do convite. Devolve false se nao ha convite. */
+export function acceptInvite(db, userId, clinicId) {
+  const inv = db.prepare("SELECT * FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(userId, clinicId);
+  if (!inv) return false;
+  // O cadastro da agenda pode ter ficado de outra pessoa enquanto o convite esperava.
+  const prof =
+    inv.professional_id &&
+    db.prepare("SELECT 1 FROM professionals WHERE id = ? AND clinic_id = ?").get(inv.professional_id, clinicId) &&
+    !db.prepare("SELECT 1 FROM clinic_members WHERE clinic_id = ? AND professional_id = ? AND user_id != ?").get(clinicId, inv.professional_id, userId)
+      ? inv.professional_id
+      : null;
+  db.prepare(`
+    INSERT OR IGNORE INTO clinic_members (user_id, clinic_id, role, accesses, professional_id, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(userId, clinicId, inv.role === "admin" ? "admin" : "atendente", inv.accesses, prof, new Date().toISOString());
+  db.prepare("DELETE FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").run(userId, clinicId);
+  return true;
+}
+
 function pickDefaultClinicId(db, user, clinics) {
   const preferred = user?.defaultClinicId || user?.default_clinic_id;
   if (preferred && clinics.some((c) => c.id === preferred)) return preferred;
@@ -695,6 +751,7 @@ export function createAuthRouter(db, { rateLimiter = createRateLimiter() } = {})
       user,
       clinics,
       activeClinicId: pickDefaultClinicId(db, user, clinics),
+      invites: listInvitesForUser(db, user.id),
     };
   }
 
@@ -710,6 +767,7 @@ export function createAuthRouter(db, { rateLimiter = createRateLimiter() } = {})
       user: session.user,
       clinics,
       activeClinicId: pickDefaultClinicId(db, session.user, clinics),
+      invites: listInvitesForUser(db, session.user.id),
       ...meta,
     });
   });
@@ -905,6 +963,29 @@ export function createAuthRouter(db, { rateLimiter = createRateLimiter() } = {})
     db.prepare("DELETE FROM sessions WHERE user_id = ? AND id != ?").run(row.id, session.sessionId);
     audit(db, req, "auth.password_changed", { userId: row.id, status: 200 });
     return res.json({ ok: true });
+  });
+
+  // Convites para trabalhar em outra clinica: so a propria pessoa aceita ou recusa.
+  router.get("/convites", (req, res) => {
+    const session = getSessionUser(db, req);
+    if (!session) return res.status(401).json({ error: "Faca login para continuar.", code: "UNAUTHORIZED" });
+    return res.json({ invites: listInvitesForUser(db, session.user.id) });
+  });
+
+  router.post("/convites/:clinicId/:acao", (req, res) => {
+    const session = getSessionUser(db, req);
+    if (!session) return res.status(401).json({ error: "Faca login para continuar.", code: "UNAUTHORIZED" });
+    const { clinicId, acao } = req.params;
+    if (acao !== "aceitar" && acao !== "recusar") return res.status(404).json({ error: "Acao invalida.", code: "NOT_FOUND" });
+    const userId = session.user.id;
+    if (!db.prepare("SELECT 1 FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(userId, clinicId)) {
+      return res.status(404).json({ error: "Convite nao encontrado.", code: "NOT_FOUND" });
+    }
+    if (acao === "aceitar") acceptInvite(db, userId, clinicId);
+    else db.prepare("DELETE FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").run(userId, clinicId);
+    audit(db, req, acao === "aceitar" ? "staff.invite_accepted" : "staff.invite_declined", { userId, clinicId, status: 200 });
+    const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
+    return res.json(authPayload(userRow));
   });
 
   router.post("/logout", (req, res) => {

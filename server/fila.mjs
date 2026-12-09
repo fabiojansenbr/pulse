@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import express from "express";
 import fs from "node:fs";
 import path from "node:path";
-import { hasAccess, hasClinicalAccess, parseAccesses, ACCESSES } from "./auth.mjs";
+import { hasAccess, hasClinicalAccess, inviteToClinic, parseAccesses, ACCESSES } from "./auth.mjs";
 import { hashPassword, makeId, normalizePhoneDigits, safeJsonParse } from "./db.mjs";
 import { audit } from "./security.mjs";
 import { generatePixQr, makePixTxid } from "./pix.mjs";
@@ -946,6 +946,18 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
       `)
       .all(req.clinic.id)
       .map((p) => ({ id: p.id, name: p.name, role: p.role, linkedUserId: p.linked_user_id || null }));
+    // Convites que esperam a pessoa aceitar: nome e e-mail como a gestão digitou.
+    const invites = db
+      .prepare("SELECT user_id, name, email, role, accesses, professional_id, created_at FROM clinic_invites WHERE clinic_id = ? ORDER BY created_at")
+      .all(req.clinic.id)
+      .map((i) => ({
+        id: i.user_id,
+        name: i.name,
+        email: i.email,
+        role: i.role,
+        accesses: [...parseAccesses(i.accesses, i.role, i.professional_id)],
+        createdAt: i.created_at,
+      }));
     return res.json({
       members: rows.map((r) => ({
         id: r.id,
@@ -955,6 +967,7 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
         accesses: [...parseAccesses(r.accesses, r.role, r.professional_id)],
         professionalId: r.professional_id || null,
       })),
+      invites,
       professionals,
     });
   });
@@ -1008,6 +1021,8 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
   const senhaOk = (s) => typeof s === "string" && s.length >= SENHA_MIN && s.length <= 256;
 
   // Cadastrar funcionário: nome, e-mail, senha inicial e equipes.
+  // E-mail que já tem conta (outra clínica) vira convite: só entra na equipe quando a pessoa aceita.
+  // A resposta é a mesma nos dois casos, para não revelar quem tem conta no Pulso.
   router.post("/acessos", (req, res) => {
     if (!hasAccess(req)) return deny(res, "Só a gestão cadastra funcionários.");
     const name = String(req.body?.name || "").trim().slice(0, 120);
@@ -1019,15 +1034,16 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     if (!list.length) return res.status(400).json({ error: "Escolha ao menos uma equipe.", code: "EMPTY" });
     if (list.includes("gestao") && req.clinicRole !== "owner") return deny(res, "Só o dono da clínica cadastra alguém na gestão.");
     const role = list.includes("gestao") ? "admin" : "atendente";
-    let user = db.prepare("SELECT id, active FROM users WHERE email = ?").get(email);
+    // Senha conferida sempre, antes de olhar o e-mail: a resposta não diz se a conta existe.
+    if (!senhaOk(password)) {
+      return res.status(400).json({ error: `A senha inicial precisa de pelo menos ${SENHA_MIN} caracteres.`, code: "WEAK_PASSWORD" });
+    }
+    let user = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
     if (user && db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ? AND clinic_id = ?").get(user.id, req.clinic.id)) {
       return res.status(409).json({ error: "Essa pessoa já faz parte da equipe.", code: "ALREADY_MEMBER" });
     }
-    if (user && !user.active) {
-      return res.status(409).json({ error: "Esse e-mail é de uma conta desativada. Use outro e-mail.", code: "INACTIVE" });
-    }
-    if (!user && !senhaOk(password)) {
-      return res.status(400).json({ error: `A senha inicial precisa de pelo menos ${SENHA_MIN} caracteres.`, code: "WEAK_PASSWORD" });
+    if (user && db.prepare("SELECT 1 FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(user.id, req.clinic.id)) {
+      return res.status(409).json({ error: "Essa pessoa já tem um convite esperando por ela.", code: "ALREADY_INVITED" });
     }
     // Consultório: liga a um cadastro da agenda ou cria um novo, com o nome da pessoa.
     let professionalId = null;
@@ -1041,21 +1057,35 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
       professionalId = out.id;
       professionalCreated = out.created;
     }
-    // Conta que já existe (trabalha em outra clínica): só entra nesta, a senha continua a dela.
-    if (!user) {
-      const id = makeId("usr");
-      db.prepare(`
-        INSERT INTO users (id, name, email, password_hash, role, default_clinic_id, active, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-      `).run(id, name, email, hashPassword(password), role, req.clinic.id, nowIso());
-      user = { id, active: 1 };
+    // Conta que já existe (trabalha em outra clínica): vira convite. A senha continua a dela e
+    // ela só entra nesta equipe quando aceitar ao entrar no Pulso.
+    if (user) {
+      inviteToClinic(db, { userId: user.id, clinicId: req.clinic.id, name, email, role, accesses: list.join(","), professionalId, invitedBy: req.user.id });
+      audit(db, req, "staff.invited", { meta: { userId: user.id, accesses: list } });
+      return res.status(201).json({ ok: true, id: user.id, professionalId, professionalCreated });
     }
+    const id = makeId("usr");
+    db.prepare(`
+      INSERT INTO users (id, name, email, password_hash, role, default_clinic_id, active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(id, name, email, hashPassword(password), role, req.clinic.id, nowIso());
     db.prepare(`
       INSERT INTO clinic_members (user_id, clinic_id, role, accesses, professional_id, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(user.id, req.clinic.id, role, list.join(","), professionalId, nowIso());
-    audit(db, req, "staff.created", { meta: { userId: user.id, accesses: list } });
-    return res.status(201).json({ ok: true, id: user.id, professionalId, professionalCreated });
+    `).run(id, req.clinic.id, role, list.join(","), professionalId, nowIso());
+    audit(db, req, "staff.created", { meta: { userId: id, accesses: list } });
+    return res.status(201).json({ ok: true, id, professionalId, professionalCreated });
+  });
+
+  // Cancelar um convite que a pessoa ainda não aceitou.
+  router.delete("/acessos/convites/:userId", (req, res) => {
+    if (!hasAccess(req)) return deny(res, "Só a gestão cuida dos funcionários.");
+    const inv = db.prepare("SELECT role FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(req.params.userId, req.clinic.id);
+    if (!inv) return res.status(404).json({ error: "Convite não encontrado.", code: "NOT_FOUND" });
+    if (inv.role === "admin" && req.clinicRole !== "owner") return deny(res, "Só o dono da clínica mexe em convite para a gestão.");
+    db.prepare("DELETE FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").run(req.params.userId, req.clinic.id);
+    audit(db, req, "staff.invite_canceled", { meta: { userId: req.params.userId } });
+    return res.json({ ok: true });
   });
 
   // Trocar a senha de um funcionário. Derruba as sessões abertas dele.
@@ -1072,7 +1102,9 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     return res.json({ ok: true });
   });
 
-  // Apagar funcionário: sai desta clínica e é desconectado. Se não trabalha em outra, a conta é desativada.
+  // Apagar funcionário: sai desta clínica (o acesso a ela cai na próxima requisição, porque a clínica é
+  // conferida a cada uma). Se não trabalha em outra, a conta é desativada e as sessões caem.
+  // Quem continua em outra clínica mantém as sessões: derrubá-las daqui o deslogaria lá.
   router.delete("/acessos/:userId", (req, res) => {
     const m = podeMexer(req, res, req.params.userId);
     if (!m) return;
@@ -1083,8 +1115,10 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
       db.prepare("UPDATE wa_contacts SET assigned_user_id = NULL WHERE clinic_id = ? AND assigned_user_id = ?").run(req.clinic.id, uid);
     } catch {}
     const outras = db.prepare("SELECT COUNT(*) AS n FROM clinic_members WHERE user_id = ?").get(uid).n;
-    if (!outras) db.prepare("UPDATE users SET active = 0 WHERE id = ?").run(uid);
-    db.prepare("DELETE FROM sessions WHERE user_id = ?").run(uid);
+    if (!outras) {
+      db.prepare("UPDATE users SET active = 0 WHERE id = ?").run(uid);
+      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(uid);
+    }
     audit(db, req, "staff.removed", { meta: { userId: uid, deactivated: !outras } });
     return res.json({ ok: true, deactivated: !outras });
   });

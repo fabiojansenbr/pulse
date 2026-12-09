@@ -1693,7 +1693,14 @@ try {
     const mk = async (name, email) => {
       const r = await httpJson("/api/admin/whatsapp/team/members", { method: "POST", headers: H, body: JSON.stringify({ name, email, password: "senha-inicial-forte" }) });
       assert.equal(r.status, 201, JSON.stringify(r.json));
-      return db.prepare("SELECT id FROM users WHERE email = ?").get(email).id;
+      const id = db.prepare("SELECT id FROM users WHERE email = ?").get(email).id;
+      // Conta que já existia (o Caio saiu da equipe no teste do WhatsApp) volta por convite: ele aceita ao entrar.
+      if (db.prepare("SELECT 1 FROM clinic_invites WHERE user_id = ? AND clinic_id = ?").get(id, clinicA.id)) {
+        const l = await loginAs(email, "senha-inicial-forte");
+        const ac = await httpJson(`/api/auth/convites/${clinicA.id}/aceitar`, { method: "POST", headers: { "Content-Type": "application/json", Cookie: l.cookie }, body: "{}" });
+        assert.equal(ac.status, 200, JSON.stringify(ac.json));
+      }
+      return id;
     };
     const ritaId = await mk("Rita Recepção", "rita@clinica-a.com");
     const caioId = await mk("Dr. Caio", "caio@clinica-a.com");
@@ -1892,13 +1899,52 @@ try {
     assert.equal((await loginAs("bia@clinica-a.com", "senha-inicial-forte")).status, 401, "senha velha não entra");
     assert.equal((await loginAs("bia@clinica-a.com", "senha-nova-da-bia")).status, 200, "senha nova entra");
 
-    // Quem trabalha em outra clínica: entra aqui com a conta dele, mas a senha só ele troca.
-    const link = await httpJson("/api/admin/acessos", { method: "POST", headers: H, body: JSON.stringify({ name: "Intruso", email: "intruso@teste.com", password: "", accesses: ["recepcao"] }) });
+    // Quem já tem conta (trabalha em outra clínica) vira convite: a gestão daqui não o põe na equipe
+    // sozinha, a resposta não diz se o e-mail tem conta e tirá-lo daqui não o desloga na clínica dele.
+    const intrusoLogin = await loginAs("intruso@teste.com", "nova-senha-bem-forte");
+    assert.equal(intrusoLogin.status, 200);
+    const HI = { "Content-Type": "application/json", Cookie: intrusoLogin.cookie };
+    assert.equal((await httpJson("/api/admin/context", { headers: HI })).status, 200, "sessão dele na clínica dele");
+    const semSenhaExiste = await httpJson("/api/admin/acessos", { method: "POST", headers: H, body: JSON.stringify({ name: "Intruso", email: "intruso@teste.com", password: "", accesses: ["recepcao"] }) });
+    const semSenhaNovo = await httpJson("/api/admin/acessos", { method: "POST", headers: H, body: JSON.stringify({ name: "Ninguém", email: "ninguem@clinica-a.com", password: "", accesses: ["recepcao"] }) });
+    assert.deepEqual([semSenhaExiste.status, semSenhaExiste.json.code], [semSenhaNovo.status, semSenhaNovo.json.code], "sem senha: mesma resposta com ou sem conta");
+    const link = await httpJson("/api/admin/acessos", { method: "POST", headers: H, body: JSON.stringify({ name: "Intruso", email: "intruso@teste.com", password: "senha-inicial-forte", accesses: ["recepcao"] }) });
+    const novato = await httpJson("/api/admin/acessos", { method: "POST", headers: H, body: JSON.stringify({ name: "Nina Nova", email: "nina@clinica-a.com", password: "senha-inicial-forte", accesses: ["recepcao"] }) });
     assert.equal(link.status, 201, JSON.stringify(link.json));
+    assert.equal(novato.status, 201, JSON.stringify(novato.json));
+    assert.deepEqual(Object.keys(link.json).sort(), Object.keys(novato.json).sort(), "conta existente e conta nova: mesma resposta");
+    assert.ok(!db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ? AND clinic_id = ?").get(link.json.id, clinicA.id), "convite não é vínculo");
+    assert.ok((await httpJson("/api/admin/acessos", { headers: H })).json.invites.some((i) => i.id === link.json.id && i.email === "intruso@teste.com"), "a gestão vê o convite pendente");
+    assert.equal((await httpJson(`/api/admin/acessos/${link.json.id}`, { method: "DELETE", headers: H })).status, 404, "sem aceitar, não há o que apagar");
+    assert.equal((await httpJson("/api/admin/context", { headers: HI })).status, 200, "convite não derruba a sessão dele");
+    assert.equal((await httpJson("/api/admin/context", { headers: { ...HI, "X-Clinic-Id": clinicA.id } })).status, 403, "sem aceitar, não entra na clínica A");
+    // A equipe do WhatsApp também só convida.
+    assert.equal((await httpJson("/api/admin/whatsapp/team/members", { method: "POST", headers: H, body: JSON.stringify({ name: "Alvo", email: "alvo@teste.com", password: "senha-inicial-forte" }) })).status, 201);
+    const alvoId = db.prepare("SELECT id FROM users WHERE email = 'alvo@teste.com'").get().id;
+    assert.ok(!db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ? AND clinic_id = ?").get(alvoId, clinicA.id), "WhatsApp não vincula sem aceite");
+    assert.equal((await httpJson(`/api/admin/acessos/convites/${alvoId}`, { method: "DELETE", headers: H })).status, 200, "a gestão cancela o convite");
+    assert.ok(!db.prepare("SELECT 1 FROM clinic_invites WHERE user_id = ?").get(alvoId));
+    assert.equal((await httpJson(`/api/admin/acessos/${novato.json.id}`, { method: "DELETE", headers: H })).status, 200);
+
+    // Ele aceita ao entrar: aí é da equipe, mas a senha continua só dele.
+    const me = await httpJson("/api/auth/me", { headers: HI });
+    assert.ok(me.json.invites.some((i) => i.clinicId === clinicA.id), "o convite aparece para ele ao entrar");
+    const aceite = await httpJson(`/api/auth/convites/${clinicA.id}/aceitar`, { method: "POST", headers: HI, body: "{}" });
+    assert.equal(aceite.status, 200, JSON.stringify(aceite.json));
+    assert.deepEqual(aceite.json.clinics.find((c) => c.id === clinicA.id).accesses, ["recepcao"]);
+    assert.equal((await httpJson("/api/admin/context", { headers: { ...HI, "X-Clinic-Id": clinicA.id } })).status, 200, "aceitou: entra na clínica A");
     assert.equal((await httpJson(`/api/admin/acessos/${link.json.id}/senha`, { method: "PUT", headers: H, body: JSON.stringify({ password: "tomei-sua-conta-123" }) })).status, 403, "não toma conta de outra clínica");
-    assert.equal((await loginAs("intruso@teste.com", "nova-senha-bem-forte")).status, 200, "a senha dele continua a mesma");
-    assert.equal((await httpJson(`/api/admin/acessos/${link.json.id}`, { method: "DELETE", headers: H })).status, 200);
+    const saiu = await httpJson(`/api/admin/acessos/${link.json.id}`, { method: "DELETE", headers: H });
+    assert.equal(saiu.status, 200);
+    assert.equal(saiu.json.deactivated, false);
+    assert.equal((await httpJson("/api/admin/context", { headers: { ...HI, "X-Clinic-Id": clinicA.id } })).status, 403, "saiu da clínica A");
+    assert.equal((await httpJson("/api/admin/context", { headers: HI })).status, 200, "sair desta clínica não derruba a sessão dele na outra");
     assert.equal((await loginAs("intruso@teste.com", "nova-senha-bem-forte")).status, 200, "sair desta clínica não desativa a conta dele na outra");
+    // Recusar: o convite some e ele não entra.
+    assert.equal((await httpJson("/api/admin/acessos", { method: "POST", headers: H, body: JSON.stringify({ name: "Intruso", email: "intruso@teste.com", password: "senha-inicial-forte", accesses: ["recepcao"] }) })).status, 201);
+    assert.equal((await httpJson(`/api/auth/convites/${clinicA.id}/recusar`, { method: "POST", headers: HI, body: "{}" })).status, 200);
+    assert.equal((await httpJson(`/api/auth/convites/${clinicA.id}/aceitar`, { method: "POST", headers: HI, body: "{}" })).status, 404, "recusado não dá para aceitar depois");
+    assert.equal((await httpJson("/api/admin/context", { headers: { ...HI, "X-Clinic-Id": clinicA.id } })).status, 403);
 
     // Apagar: sai da clínica, é desconectada e não entra mais.
     const del = await httpJson(`/api/admin/acessos/${bia.json.id}`, { method: "DELETE", headers: H });
@@ -1908,6 +1954,12 @@ try {
     assert.ok(!db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ?").get(bia.json.id));
     backfillClinicMembers(db); // o que roda a cada vez que o servidor sobe
     assert.ok(!db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ?").get(bia.json.id), "apagada não volta quando o servidor reinicia");
+    // Conta desativada responde como qualquer outra (antes era 409 INACTIVE) e não volta sozinha.
+    const reBia = await httpJson("/api/admin/acessos", { method: "POST", headers: H, body: JSON.stringify({ name: "Bia", email: "bia@clinica-a.com", password: "senha-inicial-forte", accesses: ["recepcao"] }) });
+    assert.equal(reBia.status, 201, JSON.stringify(reBia.json));
+    assert.ok(!db.prepare("SELECT 1 FROM clinic_members WHERE user_id = ?").get(bia.json.id));
+    assert.equal((await loginAs("bia@clinica-a.com", "senha-nova-da-bia")).status, 401, "continua desativada");
+    assert.equal((await httpJson(`/api/admin/acessos/convites/${bia.json.id}`, { method: "DELETE", headers: H })).status, 200);
 
     // Modo visitante: o dono vê como a recepção (sem dado clínico) e nada é gravado.
     const pac = db.prepare("SELECT id FROM patients WHERE clinic_id = ? LIMIT 1").get(clinicA.id);

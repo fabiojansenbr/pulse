@@ -604,6 +604,60 @@ try {
     assert.equal((await httpJson(`/api/public/tv/${clinicA.slug}?k=${"x".repeat(chave.json.key.length)}`)).status, 401);
   });
 
+  await test("Link publico: motivo do cancelamento tem corte e consulta encerrada nao e cancelada nem remarcada", async () => {
+    const pub = await httpJson(`/api/public/clinic/${clinicA.slug}`);
+    const svc = pub.json.services[0];
+    const prof = pub.json.professionals[0];
+    const sl = await httpJson(`/api/public/clinic/${clinicA.slug}/slots?serviceId=${svc.id}&professionalId=${prof.id}&days=14`);
+    const livres = (sl.json.slots || []).filter((s) => s.available !== false);
+    assert.ok(livres.length >= 2, "precisa de 2 horarios livres");
+    const book = await httpJson(`/api/public/clinic/${clinicA.slug}/book`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ serviceId: svc.id, professionalId: prof.id, startsAt: livres[0].startsAt, patientName: "Paciente Link Cancel", patientPhone: "11955443322", pagarNaClinica: true }),
+    });
+    assert.equal(book.status, 201, JSON.stringify(book.json));
+    const aptId = book.json.appointment.id;
+    const token = book.json.appointment.confirmToken;
+    const post = (body) => httpJson(`/api/public/confirm/${token}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const setStatus = (st) => db.prepare("UPDATE appointments SET status = ?, notes = '' WHERE id = ?").run(st, aptId);
+    const getApt = () => db.prepare("SELECT status, starts_at, notes FROM appointments WHERE id = ?").get(aptId);
+
+    // Consulta encerrada ou em curso: cancelar e remarcar dao 409 e nada muda.
+    for (const st of ["completed", "in_progress", "no_show", "cancelled", "waiting", "called"]) {
+      setStatus(st);
+      const before = getApt();
+      const c = await post({ action: "cancel", reason: "tarde demais" });
+      assert.equal(c.status, 409, `cancel em ${st}: ${JSON.stringify(c.json)}`);
+      assert.equal(c.json.code, "INVALID_STATE");
+      const r = await post({ action: "reschedule", startsAt: livres[1].startsAt });
+      assert.equal(r.status, 409, `reschedule em ${st}: ${JSON.stringify(r.json)}`);
+      assert.equal(r.json.code, "INVALID_STATE");
+      assert.deepEqual(getApt(), before, `consulta ${st} nao pode mudar`);
+    }
+
+    // Confirmar nao reescreve consulta em curso nem falta.
+    for (const st of ["in_progress", "no_show"]) {
+      setStatus(st);
+      const c = await post({ action: "confirm" });
+      assert.equal(c.status, 200);
+      assert.equal(getApt().status, st, `confirm nao muda ${st}`);
+    }
+
+    // Consulta ainda marcada: cancela, mas o motivo e cortado em 500 caracteres.
+    setStatus("scheduled");
+    const c = await post({ action: "cancel", reason: "x".repeat(5000) });
+    assert.equal(c.status, 200, JSON.stringify(c.json));
+    const after = getApt();
+    assert.equal(after.status, "cancelled");
+    assert.ok(after.notes.includes("x".repeat(500)));
+    assert.ok(!after.notes.includes("x".repeat(501)), "motivo deve ser cortado em 500");
+  });
+
   await test("Isolamento Multi-Clinica: clonar clinica B nao vaza pacientes da clinica A", async () => {
     const cloneRes = await httpJson("/api/admin/agency/clinics/clone", {
       method: "POST",
